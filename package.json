@@ -3,13 +3,15 @@
   "type": "module",
   "packageManager": "bun@1.4.0",
   "scripts": {
-    "start": "if [ -n \"$NO_COLOR\" ]; then unset FORCE_COLOR; fi; bun run src/youtube.ts",
-    "youtube": "if [ -n \"$NO_COLOR\" ]; then unset FORCE_COLOR; fi; bun run src/youtube.ts",
-    "video": "if [ -n \"$NO_COLOR\" ]; then unset FORCE_COLOR; fi; bun run src/youtube.ts",
-    "doctor": "if [ -n \"$NO_COLOR\" ]; then unset FORCE_COLOR; fi; bun run src/youtube.ts --doctor",
+    "start": "./transcripts",
+    "youtube": "./transcripts",
+    "video": "./transcripts",
+    "doctor": "./transcripts --doctor",
     "typecheck": "env -u FORCE_COLOR tsc --noEmit",
     "test": "env -u FORCE_COLOR bun test src",
-    "eval": "if [ -n \"$NO_COLOR\" ]; then unset FORCE_COLOR; fi; bun run src/eval.ts"
+    "eval": "./transcripts eval",
+    "legacy": "if [ -n \"$NO_COLOR\" ]; then unset FORCE_COLOR; fi; bun run src/youtube.ts",
+    "legacy:eval": "if [ -n \"$NO_COLOR\" ]; then unset FORCE_COLOR; fi; bun run src/eval.ts"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",

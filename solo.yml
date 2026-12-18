@@ -2,8 +2,8 @@
 name: youtube-transcript-summarizer
 icon: null
 processes:
-  'bun: start':
-    command: bun run start
+  'transcripts':
+    command: ./transcripts
     working_dir: null
     auto_start: true
     auto_restart: false

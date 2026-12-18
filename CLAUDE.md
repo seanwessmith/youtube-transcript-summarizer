@@ -1,11 +1,12 @@
-# YouTube Rag Project Guidelines
+# Transcript CLI guidelines
 
-## Commands
-- Build/Run: `bun run youtube`
-- Typecheck: `bun run typecheck`
-- TypeScript: Strict mode enabled in `tsconfig.json`
+Read `AGENTS.md` and `README.md` first. The default entrypoint is
+`cmd/transcripts/main.go`. Format Go changes with `gofmt` and keep the
+cross-runtime SQLite compatibility tests passing. The code under `src/`
+is the Bun reference used for benchmarks and rollback.
 
-## Coding Style
+## TypeScript reference
+
 - Imports: Clean imports at top, grouped by source
 - Types: Use TypeScript interfaces for data structures
 - Async: Use async/await consistently

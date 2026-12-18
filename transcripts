@@ -1,0 +1,9 @@
+#!/bin/sh
+# Run the native CLI, rebuilding only when sources or embedded assets change.
+set -eu
+root=$(CDPATH= cd "$(dirname "$0")" && pwd)
+binary="$root/bin/transcripts"
+if [ ! -x "$binary" ] || [ -n "$(find "$root/cmd" "$root/internal" "$root/go.mod" "$root/go.sum" -type f ! -name '*_test.go' -newer "$binary" -print -quit)" ]; then
+  (cd "$root" && go build -ldflags='-s -w' -o "$binary" ./cmd/transcripts)
+fi
+exec "$binary" "$@"

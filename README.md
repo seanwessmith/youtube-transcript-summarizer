@@ -4,11 +4,17 @@ This project stores YouTube, Vimeo, X, and supported iSpot ad-page transcripts i
 
 ![Synthetic CLI output showing a saved video summary](assets/summary-demo.svg)
 
-**Status:** maintained local-first CLI. Transcripts, summaries, Q&A, embeddings, and usage metrics stay in a local SQLite database unless a model request is explicitly made.
+The default CLI is written in Go. It opens existing Bun databases in place.
+The previous TypeScript implementation remains available for comparison and
+rollback. Both versions use SQLite schema version 3. No import step is required.
+
+Run `./transcripts` from this directory to build and launch. The launcher
+rebuilds when source files change. Run `bin/transcripts` directly to skip
+the source check. The Go binary does not need Bun or Node.js.
 
 ## Requirements
 
-- Bun 1.4.0
+- Go 1.27.1 to build the CLI (see `go.mod`)
 - `yt-dlp`
 - `ffmpeg`
 - `whisper-cli` from `whisper.cpp`
@@ -17,14 +23,15 @@ This project stores YouTube, Vimeo, X, and supported iSpot ad-page transcripts i
 ## Install
 
 ```bash
-git submodule update --init --recursive
-bun install
+go mod download
+./transcripts --help
 ```
 
 Build `whisper-cli` and download a Whisper model before using the local
 transcription fallback:
 
 ```bash
+git submodule update --init --recursive
 cmake -S whisper.cpp -B whisper.cpp/build
 cmake --build whisper.cpp/build --config Release
 ./whisper.cpp/models/download-ggml-model.sh large-v3-turbo
@@ -70,20 +77,26 @@ the selected profile's reasoning and verbosity settings.
 ## Commands
 
 ```bash
-bun run youtube
-bun run video
-bun run doctor
-bun run typecheck
-bun run test
+./transcripts
+./transcripts --doctor
+go build -ldflags="-s -w" -o bin/transcripts ./cmd/transcripts
+go test ./...
+go test -race ./...
+go vet ./...
 ```
 
-`bun run test` is scoped to this app's `src` tests so it does not run unrelated
-vendored tests inside `whisper.cpp`.
+For the original CLI and interoperability tests, install Bun 1.4.0 and run
+`bun install --frozen-lockfile`. Use `bun run legacy --help` for the old CLI
+and `bun run legacy:eval --help` for its evaluator. The existing `bun run youtube`,
+`video`, `start`, `doctor` and `eval` aliases now launch Go. Run `bun run typecheck`
+and `bun run test` to verify the TypeScript reference. CI installs both runtimes.
+The [benchmark and compatibility notes](docs/go-port.md) describe the offline
+comparison and tests.
 
 An opt-in paid comparison is available for an explicitly selected saved session:
 
 ```bash
-bun run eval --content-id <CONTENT_ID> --profiles cheap,balanced,quality
+./transcripts eval --content-id <CONTENT_ID> --profiles cheap,balanced,quality
 ```
 
 The evaluator never chooses content automatically. It requires `OPENAI_API_KEY`,
@@ -94,8 +107,7 @@ makes paid requests, and writes ignored Markdown and JSON results under
 ## Video Flow
 
 ```bash
-bun run youtube
-bun run video
+./transcripts
 ```
 
 The CLI can:
@@ -114,27 +126,25 @@ The CLI can:
 Non-interactive usage:
 
 ```bash
-bun run youtube "https://x.com/<USER>/status/<POST_ID>"
-bun run video "https://x.com/<USER>/status/<POST_ID>"
-bun run video "https://x.com/i/broadcasts/<BROADCAST_ID>"
-bun run youtube --url "https://www.youtube.com/watch?v=<VIDEO_ID>"
-bun run youtube --url "https://vimeo.com/<VIDEO_ID>"
-bun run youtube --url "https://x.com/<USER>/status/<POST_ID>"
-bun run youtube --url "https://www.ispot.tv/ad/AZdR/comcast-business-stuck-on-hold"
-bun run youtube --rerun "https://www.youtube.com/watch?v=<VIDEO_ID>"
-bun run youtube --rerun "https://vimeo.com/<VIDEO_ID>"
-bun run youtube --rerun "https://x.com/<USER>/status/<POST_ID>"
-bun run youtube --find "video about vector databases"
-bun run youtube --search '"vector database"'
-bun run youtube --search 'moss AND substrate'
-bun run youtube --delete "https://www.youtube.com/watch?v=<VIDEO_ID>"
-bun run youtube --delete "https://vimeo.com/<VIDEO_ID>"
-bun run youtube --delete "https://x.com/<USER>/status/<POST_ID>"
-bun run youtube --doctor
+./transcripts "https://x.com/<USER>/status/<POST_ID>"
+./transcripts "https://x.com/i/broadcasts/<BROADCAST_ID>"
+./transcripts --url "https://www.youtube.com/watch?v=<VIDEO_ID>"
+./transcripts --url "https://vimeo.com/<VIDEO_ID>"
+./transcripts --url "https://x.com/<USER>/status/<POST_ID>"
+./transcripts --url "https://www.ispot.tv/ad/AZdR/comcast-business-stuck-on-hold"
+./transcripts --rerun "https://www.youtube.com/watch?v=<VIDEO_ID>"
+./transcripts --rerun "https://vimeo.com/<VIDEO_ID>"
+./transcripts --rerun "https://x.com/<USER>/status/<POST_ID>"
+./transcripts --find "video about vector databases"
+./transcripts --search '"vector database"'
+./transcripts --search 'moss AND substrate'
+./transcripts --delete "https://www.youtube.com/watch?v=<VIDEO_ID>"
+./transcripts --delete "https://vimeo.com/<VIDEO_ID>"
+./transcripts --delete "https://x.com/<USER>/status/<POST_ID>"
+./transcripts --doctor
 ```
 
-The `youtube`, `video`, and `start` scripts run the same CLI entrypoint:
-`src/youtube.ts`.
+Use the arrow keys and Enter in the picker. In a saved session, type a menu key and press Enter. Use `x` to quit.
 
 Transcripts up to 500,000 characters use one-pass long-context summarization and
 full-transcript Q&A. Larger transcripts retain chunked summarization and use
@@ -209,14 +219,14 @@ a general summary or change the session database. The raw source is saved before
 any audit model calls, so it remains available if an audit fails.
 
 ```bash
-bun run youtube "https://www.youtube.com/watch?v=<VIDEO_ID>" --audit "Instinct"
-bun run youtube "https://www.youtube.com/watch?v=<VIDEO_ID>" --export-transcript
-bun run youtube --export-transcript "https://www.ispot.tv/ad/AZdR/comcast-business-stuck-on-hold"
-bun run youtube "https://www.youtube.com/watch?v=<VIDEO_ID>" --audit "Instinct" --transcript-file /absolute/path/transcript.txt
+./transcripts "https://www.youtube.com/watch?v=<VIDEO_ID>" --audit "Instinct"
+./transcripts "https://www.youtube.com/watch?v=<VIDEO_ID>" --export-transcript
+./transcripts --export-transcript "https://www.ispot.tv/ad/AZdR/comcast-business-stuck-on-hold"
+./transcripts "https://www.youtube.com/watch?v=<VIDEO_ID>" --audit "Instinct" --transcript-file /absolute/path/transcript.txt
 ```
 
 `--export-transcript` makes no model requests. `--transcript-file` allows a
-browser-exported or otherwise retrieved UTF-8 transcript to be used directly;
+browser-exported or otherwise retrieved UTF-8 transcript to be used directly without fetching remote metadata. In this case,
 the URL identifies the source, and the supplied file should match that video.
 `--out-dir /absolute/path` selects an artifact directory. Raw captions can
 contain incorrect names or omit content shown only on screen. Source word ranges
@@ -244,15 +254,10 @@ extensions. To enable the staged database check in a new clone, run
 Run `sh .githooks/pre-commit` to check the index manually. CI repeats this
 check after push. Ignore rules do not remove data from older commits.
 
-The main application modules are:
-
-- `src/youtube.ts`: provider retrieval, summarization, Q&A, and CLI interaction
-- `src/database.ts`: SQLite paths, migrations, backups, and transcript encoding
-- `src/transcript-search.ts` and `src/hybrid-retrieval.ts`: passage indexing and ranking
-- `src/topic-audit.ts`: evidence checks and audit exports
-- `src/captions.ts` and `src/transcription-checkpoint.ts`: caption selection and Whisper recovery
-- `src/config.ts`: model profiles and environment-driven configuration
-- `src/openai-metrics.ts`: dated token pricing, usage aggregation, and formatting
+The Go entrypoint is `cmd/transcripts/main.go`. Packages under `internal/`
+separate CLI routing and sessions (`cli`), provider and media tools (`media`),
+SQLite (`storage`), hybrid search (`retrieval`), model calls and audits (`ai`),
+and terminal and document rendering (`output`).
 
 ## License
 
@@ -260,7 +265,7 @@ The application code is available under the [MIT License](LICENSE). The `whisper
 
 ## Troubleshooting
 
-Run `bun run doctor` first. It reports missing executables or model files,
+Run `./transcripts --doctor` first. It reports missing executables or model files,
 database errors, a missing API key, and OpenAI connectivity failures.
 
 - Caption lookup prefers provided subtitles before automatic captions. A base
@@ -291,7 +296,7 @@ If YouTube says “Sign in to confirm you’re not a bot,” open the video in y
 browser and complete any verification, then run from this project directory:
 
 ```bash
-YTDLP_COOKIES_FROM_BROWSER=chrome bun run youtube "https://www.youtube.com/watch?v=hY6S__xeCjg"
+YTDLP_COOKIES_FROM_BROWSER=chrome ./transcripts "https://www.youtube.com/watch?v=hY6S__xeCjg"
 ```
 
 Use the browser where you verified the video. This opts yt-dlp into reading that

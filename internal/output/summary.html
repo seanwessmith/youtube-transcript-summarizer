@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232c6259'/%3E%3Cpath d='M25 18l24 14-24 14z' fill='%23f5f2eb'/%3E%3C/svg%3E" type="image/svg+xml">
+  <title>{{.Title}}</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #f5f2eb;
+      color: #282722;
+      font-family: ui-serif, Georgia, Cambria, "Times New Roman", serif;
+      font-size: 19px;
+      line-height: 1.68;
+      overflow-wrap: anywhere;
+      text-rendering: optimizeLegibility;
+    }
+    article { width: min(760px, calc(100% - 40px)); margin: 0 auto; padding: 72px 0 96px; }
+    header { border-bottom: 1px solid #c9c3b6; padding-bottom: 28px; margin-bottom: 44px; }
+    h1, h2 {
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+    }
+    h1 { font-size: clamp(2.25rem, 7vw, 4.25rem); margin: 0 0 .35em; max-width: 15ch; }
+    h2 { font-size: 1.2rem; margin: 2.8em 0 1em; color: #2c6259; }
+    p { margin: 0 0 1em; }
+    ul, ol { padding-left: 1.4em; margin: 0 0 1.4em; }
+    li { padding-left: .35em; margin: 0 0 .65em; }
+    li::marker { color: #97602d; }
+    li > ul, li > ol { margin-top: .65em; margin-bottom: 0; }
+    blockquote {
+      margin: 1.25em 0;
+      padding: .15em 0 .15em 1.2em;
+      border-left: 3px solid #97602d;
+      font-size: 1.08em;
+      font-style: italic;
+    }
+    blockquote p { margin: 0; }
+    a { color: #2c6259; text-underline-offset: .16em; }
+    .source {
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: .84em;
+      font-weight: 600;
+    }
+    .source-note {
+      margin: .75em 0 0;
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: .78em;
+      color: #6b685f;
+    }
+    code { font-family: ui-monospace, monospace; font-size: .82em; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #181817; color: #ebe8df; }
+      header { border-color: #3d3b36; }
+      h2, a { color: #8bc9bc; }
+      .source-note { color: #aaa69c; }
+      li::marker, blockquote { border-color: #d59a61; color: inherit; }
+      li::marker { color: #d59a61; }
+    }
+    @media (max-width: 600px) {
+      body { font-size: 17px; }
+      article { width: min(100% - 28px, 760px); padding-top: 38px; }
+    }
+  </style>
+</head>
+<body>
+  <article>
+    <header>
+      <h1>{{.Title}}</h1>
+      {{if .URL}}<a class="source" href="{{.URL}}" target="_blank" rel="noopener noreferrer">Watch original video ↗</a>{{end}}
+      <p class="source-note">{{.Note}}</p>
+    </header>
+    {{.Body}}
+  </article>
+</body>
+</html>
