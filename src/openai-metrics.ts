@@ -1,4 +1,4 @@
-export const PRICING_EFFECTIVE_DATE = "2026-08-01";
+export const PRICING_EFFECTIVE_DATE = "2026-09-22";
 
 export interface ModelTokenPricing {
   inputUsdPerMillion: number;
@@ -7,6 +7,16 @@ export interface ModelTokenPricing {
 }
 
 export const MODEL_TOKEN_PRICING: Record<string, ModelTokenPricing> = {
+  "gpt-6-luna": {
+    inputUsdPerMillion: 0.1,
+    cachedInputUsdPerMillion: 0.01,
+    outputUsdPerMillion: 0.5,
+  },
+  "gpt-6-sol": {
+    inputUsdPerMillion: 2,
+    cachedInputUsdPerMillion: 0.2,
+    outputUsdPerMillion: 10,
+  },
   "gpt-5.6-luna": {
     inputUsdPerMillion: 0.2,
     cachedInputUsdPerMillion: 0.02,

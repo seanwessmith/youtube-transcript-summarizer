@@ -8,19 +8,19 @@ import {
 } from "./config.ts";
 
 describe("configuration", () => {
-  test("defines distinct GPT-5.6 cost, balanced, and quality profiles", () => {
+  test("defines GPT-6 cost, balanced, and quality profiles", () => {
     expect(MODEL_PROFILES).toEqual({
       cheap: {
-        summary: { model: "gpt-5.6-luna", reasoningEffort: "low", verbosity: "medium" },
-        qa: { model: "gpt-5.6-luna", reasoningEffort: "low", verbosity: "low" },
+        summary: { model: "gpt-6-luna", reasoningEffort: "low", verbosity: "medium" },
+        qa: { model: "gpt-6-luna", reasoningEffort: "low", verbosity: "low" },
       },
       balanced: {
-        summary: { model: "gpt-5.6-terra", reasoningEffort: "low", verbosity: "medium" },
-        qa: { model: "gpt-5.6-luna", reasoningEffort: "low", verbosity: "low" },
+        summary: { model: "gpt-6-sol", reasoningEffort: "low", verbosity: "medium" },
+        qa: { model: "gpt-6-luna", reasoningEffort: "low", verbosity: "low" },
       },
       quality: {
-        summary: { model: "gpt-5.6-sol", reasoningEffort: "medium", verbosity: "medium" },
-        qa: { model: "gpt-5.6-luna", reasoningEffort: "low", verbosity: "low" },
+        summary: { model: "gpt-6-sol", reasoningEffort: "medium", verbosity: "medium" },
+        qa: { model: "gpt-6-luna", reasoningEffort: "low", verbosity: "low" },
       },
     });
   });

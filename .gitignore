@@ -10,9 +10,13 @@ yarn-error.log*
 lerna-debug.log*
 .pnpm-debug.log*
 tmp
-*.sqlite
-*.sqlite-shm
-*.sqlite-wal
+
+# Local SQLite files, sidecars, snapshots and interrupted backups
+*.sqlite*
+*.db
+*.db-*
+*.db.*
+db_backups/
 
 # Caches
 
@@ -178,6 +182,7 @@ dist
 
 # Finder (MacOS) folder config
 .DS_Store
+Icon?
 
 # Local binaries
 src/transcribe

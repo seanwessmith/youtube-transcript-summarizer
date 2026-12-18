@@ -19,6 +19,9 @@ const ANSI = {
   italic: "\x1b[3m",
 } as const;
 
+export const SUMMARY_SOURCE_NOTE =
+  "Based on the stored transcript. Not independently fact-checked.";
+
 const escapeHtml = (text: string): string =>
   text
     .replace(/&/g, "&amp;")
@@ -70,6 +73,7 @@ export const formatSummaryForTerminal = (
   const output: string[] = [
     style(title.trim(), ANSI.boldWhite, useColor),
     style("─".repeat(Math.min(width, Math.max(40, title.trim().length))), ANSI.dim, useColor),
+    style(SUMMARY_SOURCE_NOTE, ANSI.dim, useColor),
   ];
   let currentSection = "";
 
@@ -219,11 +223,18 @@ export const buildSummaryHtml = (document: SummaryDocument): string => `<!doctyp
       font-size: .84em;
       font-weight: 600;
     }
+    .source-note {
+      margin: .75em 0 0;
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: .78em;
+      color: #6b685f;
+    }
     code { font-family: ui-monospace, monospace; font-size: .82em; }
     @media (prefers-color-scheme: dark) {
       body { background: #181817; color: #ebe8df; }
       header { border-color: #3d3b36; }
       h2, a { color: #8bc9bc; }
+      .source-note { color: #aaa69c; }
       li::marker, blockquote { border-color: #d59a61; color: inherit; }
       li::marker { color: #d59a61; }
     }
@@ -238,6 +249,7 @@ export const buildSummaryHtml = (document: SummaryDocument): string => `<!doctyp
     <header>
       <h1>${escapeHtml(document.title)}</h1>
       ${renderSourceLink(document.sourceUrl)}
+      <p class="source-note">${escapeHtml(SUMMARY_SOURCE_NOTE)}</p>
     </header>
     ${renderSafeMarkdown(document.summary)}
   </article>

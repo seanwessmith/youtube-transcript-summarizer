@@ -20,13 +20,13 @@ describe("OpenAI request metrics", () => {
 
   test("estimates Luna cost in integer microdollars", () => {
     expect(
-      estimateCostMicrousd("gpt-5.6-luna", {
+      estimateCostMicrousd("gpt-6-luna", {
         inputTokens: 10_000,
         cachedInputTokens: 4_000,
         outputTokens: 500,
       })
-    ).toBe(1880);
-    expect(formatEstimatedCost(1880)).toBe("$0.001880");
+    ).toBe(890);
+    expect(formatEstimatedCost(890)).toBe("$0.000890");
   });
 
   test("returns unavailable for arbitrary model overrides", () => {
@@ -41,9 +41,9 @@ describe("OpenAI request metrics", () => {
 
   test("aggregates multi-request usage, duration, and known costs", () => {
     expect(
-      aggregateMetrics("gpt-5.6-luna", [
+      aggregateMetrics("gpt-6-luna", [
         {
-          model: "gpt-5.6-luna",
+          model: "gpt-6-luna",
           inputTokens: 100,
           cachedInputTokens: 20,
           outputTokens: 10,
@@ -51,7 +51,7 @@ describe("OpenAI request metrics", () => {
           estimatedCostMicrousd: 50,
         },
         {
-          model: "gpt-5.6-luna",
+          model: "gpt-6-luna",
           inputTokens: 200,
           cachedInputTokens: 40,
           outputTokens: 20,
@@ -60,7 +60,7 @@ describe("OpenAI request metrics", () => {
         },
       ])
     ).toEqual({
-      model: "gpt-5.6-luna",
+      model: "gpt-6-luna",
       inputTokens: 300,
       cachedInputTokens: 60,
       outputTokens: 30,

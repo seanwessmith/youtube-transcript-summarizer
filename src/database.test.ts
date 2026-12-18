@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -81,6 +82,34 @@ describe("database", () => {
     expect(resolveDatabasePath(requested)).toBe(path.resolve(requested));
   });
 
+  test("backs up committed WAL records while an older reader prevents checkpointing", () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, "wal.sqlite");
+    openDatabase(dbPath).db.close();
+    const writer = new Database(dbPath);
+    const reader = new Database(dbPath);
+    let reopened: ReturnType<typeof openDatabase> | undefined;
+    let restored: Database | undefined;
+    try {
+      writer.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+      writer.run("INSERT INTO content (content_id, content_type) VALUES ('before', 'youtube')");
+      writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      reader.exec("BEGIN");
+      reader.query("SELECT count(*) FROM content").get();
+      writer.run("INSERT INTO content (content_id, content_type) VALUES ('after', 'youtube')");
+      expect((writer.query("PRAGMA wal_checkpoint(FULL)").get() as { busy: number }).busy).toBe(1);
+      reopened = openDatabase(dbPath);
+      const backup = fs.readdirSync(path.join(dir, "db_backups"))[0]!;
+      restored = new Database(path.join(dir, "db_backups", backup), { readonly: true });
+      expect(restored.query("SELECT content_id FROM content ORDER BY content_id").all()).toEqual([
+        { content_id: "after" }, { content_id: "before" },
+      ]);
+      expect(restored.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+    } finally {
+      restored?.close(); reopened?.db.close(); reader.close(); writer.close();
+    }
+  });
+
   test("migrates a version 1 database without backfilling metrics", () => {
     const dbPath = path.join(makeTempDir(), "legacy.sqlite");
     const legacy = openDatabase(dbPath);
@@ -104,7 +133,7 @@ describe("database", () => {
     ).toEqual({ summary: "saved", summary_model: null, summary_cost_microusd: null });
     expect(
       (migrated.db.query("PRAGMA user_version").get() as { user_version: number }).user_version
-    ).toBe(2);
+    ).toBe(DATABASE_SCHEMA_VERSION);
     migrated.db.close();
   });
 });

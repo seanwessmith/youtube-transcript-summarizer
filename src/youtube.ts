@@ -18,7 +18,13 @@ import * as path from "node:path";
 import { parseArgs } from "node:util";
 import OpenAI from "openai";
 
+import { selectCaptionTracks, tryCaptionTracks } from "./captions.ts";
+import { searchTranscripts } from "./transcript-search.ts";
+import { chunksForKeywordHits, fuseRanks, hybridChunks, keywordQuery } from "./hybrid-retrieval.ts";
+import { getYtDlpAuthArgs, describeYtDlpFailure, isCaptionRateLimit } from "./ytdlp-auth.ts";
 import { getAppConfig, type ModelTaskProfile } from "./config.ts";
+import { auditTopic, renderTopicAudit, saveTopicAudit } from "./topic-audit.ts";
+import { hashFile, transcribeResumably, type ResumableTranscript } from "./transcription-checkpoint.ts";
 import {
   backupDatabaseIfNeeded,
   clearCachedEmbeddings,
@@ -118,13 +124,13 @@ const FFMPEG_BIN = resolveConfiguredExecutable(process.env.FFMPEG_BIN, "ffmpeg",
 const WHISPER_CLI_BIN =
   process.env.WHISPER_CLI_BIN || "./whisper.cpp/build/bin/whisper-cli";
 const WHISPER_MODEL_PATH =
-  process.env.WHISPER_MODEL_PATH || "./whisper.cpp/models/ggml-base.en.bin";
+  process.env.WHISPER_MODEL_PATH || "./whisper.cpp/models/ggml-large-v3-turbo.bin";
 
 const DEFAULT_SUMMARY_CHUNK_CONCURRENCY = 3;
 const MAX_SUMMARY_CHUNK_CONCURRENCY = 8;
 const DEFAULT_YTDLP_CONCURRENT_FRAGMENTS = 8;
 const MAX_YTDLP_CONCURRENT_FRAGMENTS = 16;
-export const WHISPER_AUDIO_FORMAT_SELECTOR = "bestaudio[abr<=80]/bestaudio";
+export const WHISPER_AUDIO_FORMAT_SELECTOR = "bestaudio[abr<=80]/bestaudio/best";
 
 export const getSummaryChunkConcurrency = (
   rawValue = process.env.SUMMARY_CHUNK_CONCURRENCY
@@ -181,7 +187,7 @@ const NO_CAPTION_PATTERNS = [
   /video doesn't have subtitles/i,
 ];
 
-const SUPPORTED_CONTENT_TYPES = ["youtube", "vimeo", "x"] as const;
+const SUPPORTED_CONTENT_TYPES = ["youtube", "vimeo", "x", "ispot"] as const;
 type ContentType = (typeof SUPPORTED_CONTENT_TYPES)[number];
 
 
@@ -675,6 +681,28 @@ const getXPostId = (input: string): string => {
   return fallbackMatch?.[1] ?? "";
 };
 
+// Broadcast IDs are alphanumeric and identify a different X resource than posts.
+const getXBroadcastId = (input: string): string => {
+  try {
+    const trimmed = input.trim();
+    const url = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    const hostname = url.hostname.replace(/^www\./, "").toLowerCase();
+    if (!["x.com", "twitter.com", "mobile.twitter.com"].includes(hostname)) return "";
+    return url.pathname.match(/^\/i\/broadcasts\/([A-Za-z0-9]{13})\/?$/)?.[1] ?? "";
+  } catch {
+    return "";
+  }
+};
+
+export const getCanonicalContentUrl = (contentType: ContentType, sourceId: string): string => {
+  if (contentType === "youtube") return `https://www.youtube.com/watch?v=${sourceId}`;
+  if (contentType === "vimeo") return `https://vimeo.com/${sourceId}`;
+  if (contentType === "ispot") return `https://www.ispot.tv/ad/${sourceId}`;
+  return sourceId.startsWith("broadcast:")
+    ? `https://x.com/i/broadcasts/${sourceId.slice("broadcast:".length)}`
+    : `https://x.com/i/status/${sourceId}`;
+};
+
 const isContentType = (value: string): value is ContentType =>
   SUPPORTED_CONTENT_TYPES.includes(value as ContentType);
 
@@ -686,6 +714,20 @@ const getContentTypeLabel = (contentType: ContentType): string => {
       return "Vimeo";
     case "x":
       return "X";
+    case "ispot":
+      return "iSpot";
+  }
+};
+
+const getISpotAdId = (input: string): string => {
+  try {
+    const trimmed = input.trim();
+    const url = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    const hostname = url.hostname.replace(/^www\./, "").toLowerCase();
+    if (hostname !== "ispot.tv") return "";
+    return url.pathname.match(/^\/ad\/([A-Za-z0-9]+)(?:\/[^/]*)?\/?$/)?.[1] ?? "";
+  } catch {
+    return "";
   }
 };
 
@@ -728,6 +770,27 @@ export const parseContentInput = (input: string): ParsedContentInput | null => {
     };
   }
 
+  const iSpotAdId = getISpotAdId(input);
+  if (iSpotAdId) {
+    return {
+      contentType: "ispot",
+      sourceId: iSpotAdId,
+      contentId: getStorageContentId("ispot", iSpotAdId),
+      canonicalUrl: getCanonicalContentUrl("ispot", iSpotAdId),
+    };
+  }
+
+  const xBroadcastId = getXBroadcastId(input);
+  if (xBroadcastId) {
+    const sourceId = `broadcast:${xBroadcastId}`;
+    return {
+      contentType: "x",
+      sourceId,
+      contentId: getStorageContentId("x", sourceId),
+      canonicalUrl: getCanonicalContentUrl("x", sourceId),
+    };
+  }
+
   const xPostId = getXPostId(input);
   if (xPostId) {
     return {
@@ -744,13 +807,7 @@ export const parseContentInput = (input: string): ParsedContentInput | null => {
 const getContentUrl = (data: ContentData): string => {
   if (data.sourceUrl) return data.sourceUrl;
 
-  if (data.contentType === "youtube") {
-    return `https://www.youtube.com/watch?v=${data.sourceId}`;
-  }
-  if (data.contentType === "vimeo") {
-    return `https://vimeo.com/${data.sourceId}`;
-  }
-  return `https://x.com/i/status/${data.sourceId}`;
+  return getCanonicalContentUrl(data.contentType, data.sourceId);
 };
 
 const getSummaryDocument = (data: ContentData): SummaryDocument => ({
@@ -806,7 +863,7 @@ const toContentData = (row: StoredContentRow | null): ContentData | null => {
     sourceUrl: row.audio_url?.trim() || "",
     title: row.title?.trim() || `${providerLabel} video ${sourceId}`,
     transcript: decodeTranscript(row.transcript),
-    summary: row.summary?.trim() || "",
+    summary: validateExactQuotes(row.summary?.trim() || "", decodeTranscript(row.transcript)),
     summaryMetrics: metricsFromStoredValues({
       model: row.summary_model,
       inputTokens: row.summary_input_tokens,
@@ -821,6 +878,9 @@ const toContentData = (row: StoredContentRow | null): ContentData | null => {
 
 async function fetchContentTitle(content: ParsedContentInput): Promise<string> {
   const providerLabel = getContentTypeLabel(content.contentType);
+  if (content.contentType === "ispot") {
+    return `${providerLabel} ad ${content.sourceId}`;
+  }
   try {
     const url = (() => {
       switch (content.contentType) {
@@ -849,7 +909,7 @@ async function fetchContentTitle(content: ParsedContentInput): Promise<string> {
   }
 }
 
-async function fetchCaptionsWithYtDlp(
+export async function fetchCaptionsWithYtDlp(
   videoUrl: string,
   sourceId: string
 ): Promise<string | null> {
@@ -859,31 +919,24 @@ async function fetchCaptionsWithYtDlp(
   const outputTemplate = path.join(tmpDir, "%(id)s.%(ext)s");
 
   try {
-    await $`${YTDLP_BIN} --no-warnings --skip-download --write-sub --write-auto-sub --sub-lang ${TRANSCRIPT_LANGUAGE} --sub-format vtt -o ${outputTemplate} ${videoUrl}`.quiet();
-
-    const allSubtitleFiles = listMatchingFiles(tmpDir, (fileName) =>
-      fileName.endsWith(".vtt")
-    );
-    const sourceSubtitleFiles = allSubtitleFiles.filter((filePath) =>
-      path.basename(filePath).startsWith(sourceId)
-    );
-    const candidates = (
-      sourceSubtitleFiles.length > 0 ? sourceSubtitleFiles : allSubtitleFiles
-    ).sort((a, b) => {
-      const rank = (filePath: string) => {
-        const base = path.basename(filePath);
-        if (base.includes(".en.")) return 0;
-        if (base.includes(".en-")) return 1;
-        return 2;
-      };
-      return rank(a) - rank(b) || a.localeCompare(b);
+    const metadataResult = await $`${YTDLP_BIN} ${getYtDlpAuthArgs()} --no-warnings --skip-download --dump-single-json ${videoUrl}`.quiet();
+    const metadata = JSON.parse(metadataResult.stdout.toString());
+    const tracks = selectCaptionTracks(metadata, TRANSCRIPT_LANGUAGE);
+    return await tryCaptionTracks(tracks, async (track) => {
+      // Keep failed/partial downloads out of subsequent attempts.
+      for (const file of listMatchingFiles(tmpDir, () => true)) fs.unlinkSync(file);
+      const flags = track.automatic
+        ? ["--write-auto-sub", "--no-write-sub"]
+        : ["--write-sub", "--no-write-auto-sub"];
+      const languagePattern = track.language.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      await $`${YTDLP_BIN} ${getYtDlpAuthArgs()} --no-warnings --skip-download ${flags} --sub-lang ${languagePattern} --sub-format vtt -o ${outputTemplate} ${videoUrl}`.quiet();
+      const files = listMatchingFiles(tmpDir, (name) => name.endsWith(".vtt"));
+      const file = files.find((file) => path.basename(file).startsWith(sourceId)) ?? files[0];
+      return file ? extractVttText(fs.readFileSync(file, "utf8")) || null : null;
+    }, (error) => {
+      const output = getProcessFailureOutput(error);
+      return isCaptionRateLimit(output) || isNoCaptionFailure(output);
     });
-
-    if (candidates.length === 0) return null;
-
-    const raw = fs.readFileSync(candidates[0], "utf8");
-    const transcript = extractVttText(raw);
-    return transcript || null;
   } catch (error) {
     const output = getProcessFailureOutput(error);
     if (/live event will begin/i.test(output)) {
@@ -894,118 +947,70 @@ async function fetchCaptionsWithYtDlp(
     if (/this video is unavailable/i.test(output)) {
       throw new Error("Video is unavailable or private.");
     }
+    if (isCaptionRateLimit(output)) {
+      console.warn("YouTube rate-limited captions; trying audio download and local Whisper transcription.");
+      return null;
+    }
     if (isNoCaptionFailure(output)) {
       console.warn("Captions unavailable, falling back to Whisper.");
       return null;
     }
 
-    throw new Error(`yt-dlp caption fetch failed: ${describeProcessError(error)}`);
+    throw new Error(`yt-dlp caption fetch failed: ${describeYtDlpFailure(describeProcessError(error))}`);
   } finally {
     removeDir(tmpDir);
   }
 }
 
-async function transcribeVideoWithWhisper(videoUrl: string): Promise<string> {
+async function transcribeVideoWithWhisper(videoUrl: string): Promise<ResumableTranscript> {
   ensureLocalFile(YTDLP_BIN, "yt-dlp binary");
   ensureLocalFile(FFMPEG_BIN, "ffmpeg binary");
   ensureLocalFile(WHISPER_CLI_BIN, "Whisper CLI binary");
   ensureLocalFile(WHISPER_MODEL_PATH, "Whisper model");
-
-  const tmpDir = createTempDir("video-transcribe-");
-  const audioTemplate = path.join(tmpDir, "audio.%(ext)s");
-
-  try {
-    try {
-      await $`${YTDLP_BIN} --no-warnings --concurrent-fragments ${YTDLP_CONCURRENT_FRAGMENTS} -f ${WHISPER_AUDIO_FORMAT_SELECTOR} -o ${audioTemplate} ${videoUrl}`.quiet();
-    } catch (error) {
-      throw new Error(`yt-dlp audio download failed: ${describeProcessError(error)}`);
-    }
-
-    const audioFiles = listMatchingFiles(
-      tmpDir,
-      (fileName) =>
-        fileName.startsWith("audio.") &&
-        !fileName.endsWith(".part") &&
-        !fileName.endsWith(".ytdl")
-    );
-    const audioFile = audioFiles[0];
-
-    if (!audioFile) {
-      throw new Error("yt-dlp did not produce an audio file for transcription.");
-    }
-
-    const audioExtension = path.extname(audioFile);
-    if (!audioExtension) {
-      throw new Error("yt-dlp produced an audio file without a usable extension.");
-    }
-    const chunkTemplate = path.join(tmpDir, `chunk_%03d${audioExtension}`);
-
-    try {
-      await $`${FFMPEG_BIN} -hide_banner -loglevel error -i ${audioFile} -f segment -segment_time 600 -c copy ${chunkTemplate}`.quiet();
-    } catch (error) {
-      throw new Error(`ffmpeg audio segmentation failed: ${describeProcessError(error)}`);
-    }
-
-    const chunkFiles = listMatchingFiles(
-      tmpDir,
-      (fileName) =>
-        fileName.startsWith("chunk_") && path.extname(fileName) === audioExtension
-    );
-
-    if (chunkFiles.length === 0) {
-      throw new Error("ffmpeg did not produce any audio chunks.");
-    }
-
-    fs.rmSync(audioFile, { force: true });
-
-    const transcriptParts: string[] = [];
-
-    for (let index = 0; index < chunkFiles.length; index += 1) {
-      const chunkFile = chunkFiles[index];
-      const baseName = path.parse(chunkFile).name;
-      const wavPath = path.join(tmpDir, `${baseName}.wav`);
-      const outputBase = path.join(tmpDir, baseName);
-
-      console.log(`Transcribing chunk ${index + 1}/${chunkFiles.length}...`);
-
-      try {
-        await $`${FFMPEG_BIN} -hide_banner -loglevel error -i ${chunkFile} -ar 16000 -ac 1 ${wavPath}`.quiet();
-      } catch (error) {
-        throw new Error(
-          `ffmpeg WAV conversion failed for chunk ${index + 1}: ${describeProcessError(error)}`
-        );
+  const whisperInfo = fs.statSync(WHISPER_CLI_BIN);
+  return transcribeResumably({
+    cacheRoot: process.env.TRANSCRIPTION_CACHE_DIR || path.join(os.homedir(), ".cache", "youtube-transcript-summarizer", "transcriptions"),
+    identity: {
+      videoUrl, language: TRANSCRIPT_LANGUAGE, modelHash: await hashFile(WHISPER_MODEL_PATH),
+      toolVersion: `${path.resolve(WHISPER_CLI_BIN)}:${whisperInfo.size}:${whisperInfo.mtimeMs}`,
+      audioFormat: WHISPER_AUDIO_FORMAT_SELECTOR,
+    },
+    progress(completed, total) {
+      if (completed) console.log(`Resuming transcription: ${completed}/${total} chunks already saved.`);
+    },
+    async prepare(downloadDirectory, chunkDirectory) {
+      let audioFile = listMatchingFiles(downloadDirectory, (name) => /^audio\.[a-z0-9]+$/i.test(name))[0];
+      if (!audioFile) {
+        const template = path.join(downloadDirectory, "audio.%(ext)s");
+        try {
+          await $`${YTDLP_BIN} ${getYtDlpAuthArgs()} --no-warnings --concurrent-fragments ${YTDLP_CONCURRENT_FRAGMENTS} -f ${WHISPER_AUDIO_FORMAT_SELECTOR} -o ${template} ${videoUrl}`.quiet();
+        } catch (error) { throw new Error(`yt-dlp audio download failed: ${describeYtDlpFailure(describeProcessError(error))}`); }
+        audioFile = listMatchingFiles(downloadDirectory, (name) => /^audio\.[a-z0-9]+$/i.test(name))[0];
       }
-
+      if (!audioFile) throw new Error("yt-dlp did not produce an audio file for transcription.");
+      const extension = path.extname(audioFile);
+      if (!extension) throw new Error("yt-dlp produced audio without a usable extension.");
+      const template = path.join(chunkDirectory, `chunk_%03d${extension}`);
       try {
-        await $`${WHISPER_CLI_BIN} --no-prints --no-timestamps --output-txt --output-file ${outputBase} --language ${TRANSCRIPT_LANGUAGE} --model ${WHISPER_MODEL_PATH} --file ${wavPath}`.quiet();
-      } catch (error) {
-        throw new Error(
-          `Whisper transcription failed for chunk ${index + 1}: ${describeProcessError(error)}`
-        );
-      }
-
+        await $`${FFMPEG_BIN} -y -hide_banner -loglevel error -i ${audioFile} -map 0:a:0 -vn -f segment -segment_time 600 -c:a copy ${template}`.quiet();
+      } catch (error) { throw new Error(`ffmpeg audio segmentation failed: ${describeProcessError(error)}`); }
+      return listMatchingFiles(chunkDirectory, (name) => name.startsWith("chunk_") && path.extname(name) === extension).map((file) => path.basename(file));
+    },
+    async transcribe(chunkFile, workDirectory, index, total) {
+      const wavPath = path.join(workDirectory, "audio.wav");
+      const outputBase = path.join(workDirectory, "transcript");
+      console.log(`Transcribing chunk ${index + 1}/${total}...`);
+      try {
+        await $`${FFMPEG_BIN} -y -hide_banner -loglevel error -i ${chunkFile} -ar 16000 -ac 1 ${wavPath}`.quiet();
+      } catch (error) { throw new Error(`ffmpeg WAV conversion failed for chunk ${index + 1}: ${describeProcessError(error)}`); }
+      try {
+        await $`${WHISPER_CLI_BIN} --flash-attn --no-prints --output-txt --output-file ${outputBase} --language ${TRANSCRIPT_LANGUAGE} --model ${WHISPER_MODEL_PATH} --file ${wavPath}`.quiet();
+      } catch (error) { throw new Error(`Whisper transcription failed for chunk ${index + 1}: ${describeProcessError(error)}`); }
       const transcriptPath = `${outputBase}.txt`;
-      if (!fs.existsSync(transcriptPath)) {
-        throw new Error(`Whisper did not produce ${path.basename(transcriptPath)}.`);
-      }
-
-      const chunkTranscript = normalizeTranscriptText(
-        fs.readFileSync(transcriptPath, "utf8")
-      );
-      if (chunkTranscript) transcriptParts.push(chunkTranscript);
-      fs.rmSync(chunkFile, { force: true });
-      fs.rmSync(wavPath, { force: true });
-    }
-
-    const transcript = transcriptParts.join("\n\n").trim();
-    if (!transcript) {
-      throw new Error("Whisper returned an empty transcript.");
-    }
-
-    return transcript;
-  } finally {
-    removeDir(tmpDir);
-  }
+      if (!fs.existsSync(transcriptPath)) throw new Error("Whisper did not produce a chunk transcript.");
+      return normalizeTranscriptText(fs.readFileSync(transcriptPath, "utf8"));
+    },
+  });
 }
 
 const storeQA = (
@@ -1065,7 +1070,7 @@ async function getOrCreateTranscript(
 ): Promise<ContentData> {
   const content = parseContentInput(url);
   if (!content) {
-    throw new Error("Only YouTube, Vimeo, and X URLs are supported.");
+    throw new Error("Only YouTube, Vimeo, X, and supported iSpot ad URLs are supported.");
   }
   const fetchableUrl = getFetchableUrl(url, content);
 
@@ -1082,8 +1087,10 @@ async function getOrCreateTranscript(
   const titlePromise = fetchContentTitle(content);
 
   let transcript = await fetchCaptionsWithYtDlp(fetchableUrl, content.sourceId);
+  let transcription: ResumableTranscript | undefined;
   if (!transcript) {
-    transcript = await transcribeVideoWithWhisper(fetchableUrl);
+    transcription = await transcribeVideoWithWhisper(fetchableUrl);
+    transcript = transcription.text;
   }
 
   const title = await titlePromise;
@@ -1157,6 +1164,9 @@ async function getOrCreateTranscript(
     tx();
     console.log("Transcript stored for", content.contentId);
   }
+
+  try { transcription?.acknowledge(); }
+  catch { console.warn("Transcript saved; its local resume cache could not yet be removed."); }
 
   return {
     contentId: content.contentId,
@@ -1392,6 +1402,77 @@ Return Markdown with exactly these sections:
 ## Explicit Recommendations
 - Advice or actions clearly stated by the speaker; write "None" if absent`;
 
+const normalizeQuoteMatchText = (value: string): string =>
+  value
+    .normalize("NFKC")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2013\u2014]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const quoteCandidateFromBullet = (value: string): string => {
+  const withoutMarkdown = value
+    .replace(/^\s*(?:\*\*|__)?/, "")
+    .replace(/(?:\*\*|__)?\s*$/, "")
+    .trim();
+  const quoted = withoutMarkdown.match(/^["\u201C](.+)["\u201D][.!?]?$/);
+  return (quoted?.[1] ?? withoutMarkdown).trim();
+};
+
+export const validateExactQuotes = (summary: string, transcript: string): string => {
+  const normalizedTranscript = normalizeQuoteMatchText(transcript);
+  const lines = summary.split(/\r?\n/);
+  const output: string[] = [];
+  let inQuoteSection = false;
+  let quoteSectionHasContent = false;
+
+  const finishQuoteSection = () => {
+    if (inQuoteSection && !quoteSectionHasContent) {
+      while (output.at(-1)?.trim() === "") output.pop();
+      output.push("- None", "");
+    }
+  };
+
+  for (const line of lines) {
+    const heading = line.match(/^#{1,6}\s+(.+)$/);
+    if (heading) {
+      finishQuoteSection();
+      inQuoteSection = heading[1].trim().toLowerCase() === "exact quotes";
+      quoteSectionHasContent = false;
+      output.push(line);
+      continue;
+    }
+
+    if (!inQuoteSection) {
+      output.push(line);
+      continue;
+    }
+
+    const bullet = line.match(/^(\s*[-*+]\s+)(.+)$/);
+    if (!bullet) {
+      if (line.trim()) quoteSectionHasContent = true;
+      output.push(line);
+      continue;
+    }
+
+    const candidate = quoteCandidateFromBullet(bullet[2]);
+    if (/^none[.!]?$/i.test(candidate)) {
+      quoteSectionHasContent = true;
+      output.push(line);
+    } else if (
+      candidate.length > 0 &&
+      normalizedTranscript.includes(normalizeQuoteMatchText(candidate))
+    ) {
+      quoteSectionHasContent = true;
+      output.push(line);
+    }
+  }
+
+  finishQuoteSection();
+  return output.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+};
+
 async function summarizeOversizedChunk(
   chunk: string,
   chunkNum?: number,
@@ -1536,13 +1617,15 @@ export async function summarizeTranscript(
   if (shouldUseDirectContext(transcript)) {
     try {
       console.log("Using one-pass long-context summarization...");
-      return withWallClockDuration(
-        await complete(
+      const result = await complete(
           profile,
           FINAL_SUMMARY_INSTRUCTIONS,
           `Summarize this complete transcript faithfully.\n\n${transcript}`
-        )
-      );
+        );
+      return withWallClockDuration({
+        ...result,
+        text: validateExactQuotes(result.text, transcript),
+      });
     } catch (error) {
       if (!(error instanceof OpenAIRequestError) || !isOpenAIRequestTooLarge(error.details)) {
         throw error;
@@ -1550,9 +1633,11 @@ export async function summarizeTranscript(
       console.log("Direct summary request was too large; falling back to chunked summarization...");
     }
   }
-  return withWallClockDuration(
-    await summarizeTranscriptChunked(transcript, complete, profile)
-  );
+  const result = await summarizeTranscriptChunked(transcript, complete, profile);
+  return withWallClockDuration({
+    ...result,
+    text: validateExactQuotes(result.text, transcript),
+  });
 }
 
 async function getEmbeddings(texts: string[]): Promise<number[][]> {
@@ -1773,21 +1858,21 @@ export const buildQaPromptInput = (
     ? `Question: ${question}\n\nComplete transcript:\n${transcript}`
     : `Question: ${question}\n\nRetrieved transcript excerpts:\n${retrievedContext ?? ""}`;
 
-async function answerQuestion(
+export async function answerQuestion(
   transcript: string,
   question: string,
-  index?: RagIndex
+  retrieval?: { getIndex: () => Promise<RagIndex>; keywordChunks: () => TextChunk[] },
+  complete = completeChat
 ): Promise<CompletionResult> {
   let context: string | undefined;
   if (getQaContextMode(transcript) === "retrieval") {
-    if (!index) throw new Error("A Q&A retrieval index is required for long transcripts.");
-    const contextChunks = await selectRelevantChunks(
-      index,
-      question,
-      getEmbedding,
-      QA_CONTEXT_CHUNKS,
-      QA_MIN_RELEVANCE_SCORE
-    );
+    if (!retrieval) throw new Error("A Q&A retrieval index is required for long transcripts.");
+    const contextChunks = await hybridChunks(async () => {
+      const index = await retrieval.getIndex();
+      return (await selectRelevantChunks(index, question, getEmbedding,
+        QA_CONTEXT_CHUNKS, QA_MIN_RELEVANCE_SCORE))
+        .sort((a, b) => b.score - a.score).map(entry => entry.chunk);
+    }, retrieval.keywordChunks, QA_CONTEXT_CHUNKS);
     if (contextChunks.length === 0) {
       const usage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
       return {
@@ -1803,7 +1888,7 @@ async function answerQuestion(
     context = formatContext(contextChunks);
   }
 
-  return completeChat(
+  return complete(
     PROVIDERS.QA,
     `You answer questions about a video transcript.
 
@@ -1817,13 +1902,16 @@ Rules:
   );
 }
 
-async function restoreSession(
+export async function restoreSession(
   database: DatabaseHandle,
-  narrative: string
+  narrative: string,
+  embedQuery = getEmbedding,
+  embedSessions = getOrCreateFindEmbeddings
 ): Promise<ContentData> {
+  if (!narrative.trim()) throw new Error("Enter a search term.");
   const rows = (
     database.db
-      .query("SELECT * FROM content WHERE content_type IN ('youtube', 'vimeo', 'x')")
+      .query("SELECT * FROM content WHERE content_type IN ('youtube', 'vimeo', 'x', 'ispot')")
       .all() as StoredContentRow[]
   )
     .map((row) => toContentData(row))
@@ -1831,30 +1919,43 @@ async function restoreSession(
 
   if (rows.length === 0) throw new Error("No video sessions saved.");
 
-  const queryEmbedding = await getEmbedding(narrative);
-  if (queryEmbedding.length === 0) {
-    throw new Error("Could not embed the search query.");
+  const lexical = findKeywordSessions(database.db, narrative, rows);
+  let semantic: ContentData[] = [];
+  try {
+    const queryEmbedding = await embedQuery(narrative);
+    if (queryEmbedding.length === 0) throw new Error("Could not embed the search query.");
+    const summaryEmbeddings = await embedSessions(database, rows);
+    semantic = rows.map((row, index) => ({ row,
+      score: cosineSimilarity(queryEmbedding, summaryEmbeddings[index] || []) }))
+      .filter(entry => entry.score >= FIND_MATCH_THRESHOLD)
+      .sort((a, b) => b.score - a.score).map(entry => entry.row);
+  } catch (error) {
+    if (!lexical.length) throw error;
+    console.warn("Semantic search unavailable; using local transcript matches.");
   }
-
-  const summaryEmbeddings = await getOrCreateFindEmbeddings(database, rows);
-
-  let bestIndex = -1;
-  let bestScore = -Infinity;
-
-  summaryEmbeddings.forEach((embedding, index) => {
-    const score = embedding.length === 0 ? 0 : cosineSimilarity(queryEmbedding, embedding);
-    if (score > bestScore) {
-      bestScore = score;
-      bestIndex = index;
-    }
-  });
-
-  if (bestIndex === -1 || bestScore < FIND_MATCH_THRESHOLD) {
+  const ranked = fuseRanks([semantic, lexical], row => row.contentId);
+  if (!ranked.length) {
     throw new Error("No close match found.");
   }
-
-  return rows[bestIndex];
+  return ranked[0];
 }
+
+export const findKeywordSessions = <T extends { contentId: string; title: string }>(
+  db: Database, narrative: string, rows: T[]
+): T[] => {
+  if (!narrative.trim()) return [];
+  const query = keywordQuery(narrative);
+  const byId = new Map(rows.map(row => [row.contentId, row]));
+  let hits: T[] = [];
+  if (query) {
+    try {
+      hits = searchTranscripts(db, query, 100)
+        .map(hit => byId.get(hit.contentId)).filter((row): row is T => Boolean(row));
+    } catch { /* Title and semantic search can still work if the local index fails. */ }
+  }
+  const titleMatches = rows.filter(row => row.title.toLowerCase().includes(narrative.trim().toLowerCase()));
+  return fuseRanks([titleMatches, hits], row => row.contentId);
+};
 
 async function exportQA(
   db: Database,
@@ -1980,6 +2081,24 @@ export const runDoctor = async (): Promise<boolean> => {
   return checks.every((check) => check.ok);
 };
 
+async function runTopicAudit(
+  transcript: string,
+  topic: string,
+  source: { id: string; title: string; url: string },
+) {
+  return auditTopic(transcript, topic, source,
+    (instructions, prompt) => completeChat(PROVIDERS.QA, instructions, prompt),
+    (chunk, total, pass) => console.log(`Auditing section ${chunk}/${total}, pass ${pass}/2...`));
+}
+
+function exportRawTranscript(data: ContentData): string {
+  const directory = path.join(os.homedir(), ".codex", "youtube-transcripts", data.contentId);
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const filename = path.join(directory, `transcript-${Date.now()}.txt`);
+  fs.writeFileSync(filename, data.transcript, { mode: 0o600 });
+  return filename;
+}
+
 async function main() {
   const { values, positionals } = parseArgs({
     args: Bun.argv.slice(2),
@@ -1987,8 +2106,13 @@ async function main() {
       url: { type: "string", short: "u" },
       rerun: { type: "string", short: "r" },
       find: { type: "string", short: "f" },
+      search: { type: "string" },
       delete: { type: "string", short: "d" },
       doctor: { type: "boolean" },
+      audit: { type: "string" },
+      "transcript-file": { type: "string" },
+      "export-transcript": { type: "boolean" },
+      "out-dir": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
     allowPositionals: true,
@@ -1999,11 +2123,16 @@ async function main() {
 Usage: bun run src/youtube.ts [url] [options]
 
 Options:
-  -u, --url <url>      Process a YouTube, Vimeo, or X URL directly (non-interactive)
-  -r, --rerun <url>    Re-fetch and re-summarize a saved YouTube, Vimeo, or X URL
-  -f, --find <text>    Find a saved video session by semantic match
+  -u, --url <url>      Process a YouTube, Vimeo, X, or iSpot URL directly (non-interactive)
+  -r, --rerun <url>    Re-fetch and re-summarize a saved video or iSpot URL
+  -f, --find <text>    Find a saved video session using meaning and keywords
+      --search <query> Search saved transcript passages locally with FTS5 (no API)
   -d, --delete <url>   Delete a saved video session and its Q&A
       --doctor         Validate local tools, storage, and OpenAI access
+      --audit <topic>   Review every transcript section twice; save quote-checked audit
+      --transcript-file <path>  Use a local transcript for audit/export (requires URL)
+      --export-transcript      Save raw transcript without summary or model requests
+      --out-dir <path>  Artifact destination directory for audit/export
   -h, --help           Show this help message
 
 Interactive mode:
@@ -2014,6 +2143,95 @@ Interactive mode:
 
   if (values.doctor) {
     if (!(await runDoctor())) process.exitCode = 1;
+    return;
+  }
+
+  if (values.search !== undefined) {
+    let database: DatabaseHandle | undefined;
+    try {
+      if (values.url || values.rerun || values.find || values.delete || values.audit !== undefined ||
+          values["export-transcript"] || values["transcript-file"] || values["out-dir"] || positionals.length) {
+        throw new Error("Use --search on its own to search saved transcripts.");
+      }
+      if (!values.search.trim()) throw new Error("Enter a keyword or FTS5 expression to search.");
+      const dbPath = resolveDatabasePath();
+      if (!fs.existsSync(dbPath)) {
+        console.log("No saved transcript database. Save a video session first.");
+        return;
+      }
+      database = openDatabase(dbPath);
+      const results = searchTranscripts(database.db, values.search);
+      console.log(`Local transcript search: ${values.search}\n`);
+      for (const result of results) {
+        const sourceUrl = isContentType(result.contentType)
+          ? getCanonicalContentUrl(result.contentType, getSourceIdFromStorage(result.contentId, result.contentType))
+          : result.contentId;
+        console.log(`${result.title || result.contentId}${result.author ? ` — ${result.author}` : ""}`);
+        console.log(`${sourceUrl}\nWords ${result.startWord}-${result.endWord}: ${result.excerpt}\n`);
+      }
+      console.log(results.length ? `${results.length} matching passages (up to 10 shown). Word ranges refer to source chunks, not timestamps.` : "No matching passages. Try related words or a broader query.");
+    } catch (error) {
+      console.error("Error:", error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    } finally {
+      database?.db.close();
+    }
+    return;
+  }
+
+  if (values.audit !== undefined || values["export-transcript"]) {
+    try {
+      if (values.rerun || values.find || values.delete) throw new Error("Audit/export requires a URL and cannot be combined with rerun, find, or delete.");
+      if (values.audit !== undefined && !values.audit.trim()) throw new Error("Enter a topic to audit.");
+      const url = values.url?.trim() || positionals[0]?.trim() || "";
+      const content = parseContentInput(url);
+      if (!content) throw new Error("Provide a YouTube, Vimeo, X, or iSpot URL for audit/export.");
+      let transcript: string | undefined;
+      let title = `${formatProviderLabel(content.contentType)} video ${content.sourceId}`;
+      const dbPath = resolveDatabasePath();
+      if (fs.existsSync(dbPath)) {
+        const savedDb = new Database(dbPath, { readonly: true });
+        try {
+          const row = savedDb.query("SELECT * FROM content WHERE content_id = ? AND content_type = ?").get(content.contentId, content.contentType) as StoredContentRow | null;
+          const saved = toContentData(row);
+          if (saved) { transcript = saved.transcript; title = saved.title; }
+        } finally { savedDb.close(); }
+      }
+      let transcription: ResumableTranscript | undefined;
+      if (values["transcript-file"]) {
+        transcript = fs.readFileSync(path.resolve(values["transcript-file"]), "utf8");
+        title = await fetchContentTitle(content);
+      } else if (!transcript) {
+        title = await fetchContentTitle(content);
+        transcript = await fetchCaptionsWithYtDlp(getFetchableUrl(url, content), content.sourceId) ?? undefined;
+        if (!transcript) {
+          transcription = await transcribeVideoWithWhisper(getFetchableUrl(url, content));
+          transcript = transcription.text;
+        }
+      }
+      if (!transcript.trim()) throw new Error("The transcript is empty.");
+      const root = path.resolve(values["out-dir"] || path.join(os.homedir(), ".codex", "youtube-transcripts", content.contentId));
+      fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+      // Preserve retrieved source before any model request so an audit failure loses no transcript.
+      const filename = path.join(root, `transcript-${Date.now()}.txt`);
+      fs.writeFileSync(filename, transcript, { mode: 0o600 });
+      transcription?.acknowledge();
+      console.log(`Transcript saved: ${filename}`);
+      if (values.audit !== undefined) {
+        const audit = await runTopicAudit(transcript, values.audit, { id: content.contentId, title, url: content.canonicalUrl });
+        const directory = saveTopicAudit(audit, transcript, path.join(root, "audits"));
+        console.log(renderTopicAudit(audit));
+        console.log(`\nAudit usage: ${formatRequestMetrics(audit.metrics)}\nSaved audit and source: ${directory}`);
+      }
+    } catch (error) {
+      console.error("Error:", error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (values["transcript-file"] || values["out-dir"]) {
+    console.error("--transcript-file and --out-dir require --audit or --export-transcript.");
+    process.exitCode = 1;
     return;
   }
 
@@ -2030,7 +2248,7 @@ Interactive mode:
     if (values.delete) {
       const content = parseContentInput(values.delete.trim());
       if (!content) {
-        throw new Error("Please provide a valid YouTube, Vimeo, or X URL to delete.");
+        throw new Error("Please provide a valid YouTube, Vimeo, X, or iSpot URL to delete.");
       }
 
       const existing = db
@@ -2068,7 +2286,7 @@ Interactive mode:
         .query(
           `SELECT content_id, content_type, title, DATE(created_at) AS created
            FROM content
-           WHERE content_type IN ('youtube', 'vimeo', 'x')
+           WHERE content_type IN ('youtube', 'vimeo', 'x', 'ispot')
            ORDER BY created_at DESC`
         )
         .all() as {
@@ -2101,17 +2319,15 @@ Interactive mode:
             return [{ name: `Process URL: ${term}`, value: `__url:${term}` }];
           }
 
-          const lowerTerm = term.toLowerCase();
-          return sessions
-            .filter((session) =>
-              (session.title || session.content_id).toLowerCase().includes(lowerTerm)
-            )
+          return findKeywordSessions(db, term, sessions.map(session => ({
+            ...session, contentId: session.content_id, title: session.title || session.content_id,
+          })))
             .map((session) => ({
               name: `${
                 session.title || session.content_id
               } (${formatProviderLabel(session.content_type)}) [${session.created}]`,
               value: session.content_id,
-            }));
+            })).concat([{ name: `Search by meaning: ${term}`, value: `__find:${term}` }]);
         },
         pageSize: 12,
       });
@@ -2120,13 +2336,16 @@ Interactive mode:
         if (parseContentInput(lastTerm)) {
           data = await getOrCreateTranscript(database, lastTerm.trim());
         } else {
-          const url = await input({ message: "Enter YouTube, Vimeo, or X URL:" });
+          const url = await input({ message: "Enter YouTube, Vimeo, X, or iSpot URL:" });
           data = await getOrCreateTranscript(database, url.trim());
         }
         printSummary(data, { clearBefore: true });
       } else if (pick.startsWith("__url:")) {
         data = await getOrCreateTranscript(database, pick.slice(6).trim());
         printSummary(data, { clearBefore: true });
+      } else if (pick.startsWith("__find:")) {
+        data = await restoreSession(database, pick.slice(7).trim());
+        printSummary(data);
       } else {
         const row = db
           .query("SELECT * FROM content WHERE content_id = ?")
@@ -2154,6 +2373,7 @@ Interactive mode:
         expanded: true,
         choices: [
           { key: "n", name: "New question", value: "__new" },
+          { key: "a", name: "Audit a topic (all sections, checked quotes)", value: "__audit" },
           ...(qaRows.length > 0
             ? [{ key: "p" as const, name: "Previous questions", value: "__previous" }]
             : []),
@@ -2166,6 +2386,21 @@ Interactive mode:
       });
 
       if (selection === "__exit") break;
+
+      if (selection === "__audit") {
+        const topic = (await input({ message: "Topic to audit (e.g. Instinct):" })).trim();
+        if (!topic) continue;
+        try {
+          const audit = await runTopicAudit(data.transcript, topic, { id: data.contentId, title: data.title, url: getContentUrl(data) });
+          const directory = saveTopicAudit(audit, data.transcript);
+          const text = renderTopicAudit(audit);
+          console.log(`\n${text}\nAudit usage: ${formatRequestMetrics(audit.metrics)}\nSaved audit and source: ${directory}\n`);
+          storeQA(database, data.contentId, `Topic audit: ${topic}`, { text, metrics: audit.metrics });
+        } catch (error) {
+          console.error(`Audit failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        continue;
+      }
 
       if (selection === "__open") {
         try {
@@ -2230,6 +2465,7 @@ Interactive mode:
             message: "Export format:",
             choices: [
               { name: "Formatted summary (.html)", value: "summary-html" as const },
+              { name: "Raw transcript (.txt)", value: "transcript" as const },
               { name: "Q&A Markdown (.md)", value: "markdown" as const },
               { name: "Q&A JSON (.json)", value: "json" as const },
             ],
@@ -2237,6 +2473,8 @@ Interactive mode:
           const filename =
             format === "summary-html"
               ? exportSummaryHtml(getSummaryDocument(data))
+              : format === "transcript"
+              ? exportRawTranscript(data)
               : await exportQA(db, data.contentId, data.title, format);
           console.log(`\nExported to: ${filename}\n`);
         } catch (error) {
@@ -2252,15 +2490,25 @@ Interactive mode:
         const trimmedQuestion = question.trim();
         if (!trimmedQuestion) continue;
 
-        if (getQaContextMode(data.transcript) === "retrieval" && !qaIndexPromise) {
-          console.log("Indexing transcript for Q&A...");
-          qaIndexPromise = buildQaIndex(database, data.contentId, data.transcript);
-        }
-
         const answer = await answerQuestion(
           data.transcript,
           trimmedQuestion,
-          qaIndexPromise ? await qaIndexPromise : undefined
+          {
+            getIndex: () => {
+              if (!qaIndexPromise) {
+                console.log("Indexing transcript for Q&A...");
+                qaIndexPromise = buildQaIndex(database, data.contentId, data.transcript)
+                  .catch(error => { qaIndexPromise = undefined; throw error; });
+              }
+              return qaIndexPromise;
+            },
+            keywordChunks: () => {
+              const query = keywordQuery(trimmedQuestion, "any");
+              if (!query) return [];
+              const hits = searchTranscripts(db, query, 20, { contentId: data.contentId, textOnly: true });
+              return chunksForKeywordHits(chunkText(data.transcript, QA_CHUNK_CONFIG), hits);
+            },
+          }
         );
         console.log(`\nAnswer: ${answer.text}\n`);
         console.log(`Q&A usage: ${formatRequestMetrics(answer.metrics)}\n`);

@@ -10,12 +10,45 @@ import {
   getQaContextMode,
   getSummaryChunkConcurrency,
   getVideoId,
+  getCanonicalContentUrl,
   getYtDlpConcurrentFragments,
   parseContentInput,
   sanitizeColorEnv,
   shouldUseDirectContext,
   summarizeTranscript,
+  validateExactQuotes,
 } from "./youtube.ts";
+
+describe("validateExactQuotes", () => {
+  test("keeps transcript quotes while removing unsupported paraphrases", () => {
+    const summary = `## Overall Summary
+A discussion.
+
+## Exact Quotes
+- “You have to move through and around the blockers.”
+- “A polished sentence that was never spoken.”
+
+## Explicit Recommendations
+- Keep searching`;
+    const transcript = "You have to move through and around the blockers. Keep searching.";
+
+    const validated = validateExactQuotes(summary, transcript);
+
+    expect(validated).toContain("You have to move through and around the blockers.");
+    expect(validated).not.toContain("polished sentence");
+    expect(validated).toContain("## Explicit Recommendations");
+  });
+
+  test("writes None when no proposed exact quote occurs in the transcript", () => {
+    const validated = validateExactQuotes(
+      "## Exact Quotes\n- \"A repaired quote.\"\n\n## People & References\n- Ada",
+      "Different source words."
+    );
+
+    expect(validated).toContain("## Exact Quotes\n- None");
+    expect(validated).toContain("## People & References");
+  });
+});
 
 describe("getVideoId", () => {
   test("parses common YouTube URL forms", () => {
@@ -61,6 +94,19 @@ describe("parseContentInput", () => {
     });
   });
 
+  test("parses iSpot ad pages and keeps their identity separate from video providers", () => {
+    const url = "https://www.ispot.tv/ad/AZdR/comcast-business-stuck-on-hold";
+    expect(parseContentInput(url)).toEqual({
+      contentType: "ispot",
+      sourceId: "AZdR",
+      contentId: "ispot:AZdR",
+      canonicalUrl: "https://www.ispot.tv/ad/AZdR",
+    });
+    expect(parseContentInput("ispot.tv/ad/AZdR?campaign=1")?.contentId).toBe("ispot:AZdR");
+    expect(parseContentInput("https://example.com/ad/AZdR/comcast-business-stuck-on-hold")).toBeNull();
+    expect(getCanonicalContentUrl("ispot", "AZdR")).toBe("https://www.ispot.tv/ad/AZdR");
+  });
+
   test("parses X and Twitter status URLs with provider-prefixed storage IDs", () => {
     expect(
       parseContentInput("https://x.com/JohnathanBi/status/2068710558975590739")
@@ -80,6 +126,31 @@ describe("parseContentInput", () => {
       canonicalUrl: "https://x.com/i/status/2068710558975590739",
     });
   });
+
+  test("routes X broadcasts to processing and preserves their identity in saved links", () => {
+    const canonicalUrl = "https://x.com/i/broadcasts/1AGRnZvqoEVGl";
+    for (const url of [canonicalUrl, "twitter.com/i/broadcasts/1AGRnZvqoEVGl?s=20", "https://www.x.com/i/broadcasts/1AGRnZvqoEVGl/"]) {
+      expect(parseContentInput(url)).toEqual({
+        contentType: "x",
+        sourceId: "broadcast:1AGRnZvqoEVGl",
+        contentId: "x:broadcast:1AGRnZvqoEVGl",
+        canonicalUrl,
+      });
+    }
+    const savedSourceId = "x:broadcast:1AGRnZvqoEVGl".slice("x:".length);
+    expect(getCanonicalContentUrl("x", savedSourceId)).toBe(canonicalUrl);
+    expect(getCanonicalContentUrl("x", "2068710558975590739")).toBe("https://x.com/i/status/2068710558975590739");
+  });
+
+  test("rejects malformed broadcasts and unrelated hosts", () => {
+    for (const url of [
+      "https://example.com/i/broadcasts/1AGRnZvqoEVGl",
+      "https://x.com/i/broadcasts/",
+      "https://x.com/i/broadcasts/short",
+      "https://x.com/i/broadcasts/1AGRnZvqoEVGl/extra",
+    ]) expect(parseContentInput(url)).toBeNull();
+  });
+
 });
 
 describe("extractVttText", () => {
@@ -219,7 +290,7 @@ describe("getSummaryChunkConcurrency", () => {
 
 describe("Whisper audio download settings", () => {
   test("prefers speech-grade audio with a full-quality fallback", () => {
-    expect(WHISPER_AUDIO_FORMAT_SELECTOR).toBe("bestaudio[abr<=80]/bestaudio");
+    expect(WHISPER_AUDIO_FORMAT_SELECTOR).toBe("bestaudio[abr<=80]/bestaudio/best");
   });
 
   test("defaults invalid fragment concurrency and caps high values", () => {

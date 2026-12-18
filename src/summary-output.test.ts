@@ -39,6 +39,7 @@ describe("buildSummaryHtml", () => {
     expect(html).toContain("Content-Security-Policy");
     expect(html).toContain("img-src data:");
     expect(html).toContain('<link rel="icon" href="data:image/svg+xml,');
+    expect(html).toContain("Based on the stored transcript. Not independently fact-checked.");
     expect(html).toContain("font-family: ui-serif, Georgia");
     expect(html).toContain("overflow-wrap: anywhere");
     expect(html).toContain("<h2>Main Points</h2>");
@@ -91,6 +92,7 @@ An *episodic* journey home.
     );
 
     expect(output).toContain("The Odyssey\n────────────────────────────────────────");
+    expect(output).toContain("Based on the stored transcript. Not independently fact-checked.");
     expect(output).toContain("Overall Summary\n\n  An episodic journey home.");
     expect(output).toContain("  • A long first point that needs to wrap");
     expect(output).toContain("    cleanly in a narrow terminal window.");

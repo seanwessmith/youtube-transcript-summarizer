@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+# Inspect the index, including force-added files, without opening the live DB.
+paths=$(git ls-files --cached -- \
+  ':(icase)*.sqlite*' ':(icase)*.db' ':(icase)*.db-*' ':(icase)*.db.*' \
+  ':(icase,glob)**/db_backups/**')
+if [ -n "$paths" ]; then
+  printf 'Remove local database files from the Git index:\n%s\n' "$paths" >&2
+  exit 1
+fi
+
+# TRANSCRIPTS_DB can point to a file with any name. Print filenames only.
+if git grep --cached -al '^SQLite format 3' --; then
+  echo 'SQLite data found in the Git index. Keep it outside version control.' >&2
+  exit 1
+else
+  status=$?
+  [ "$status" -eq 1 ] || exit "$status"
+fi

@@ -10,36 +10,36 @@ export interface ModelTaskProfile {
 export const MODEL_PROFILES = {
   cheap: {
     summary: {
-      model: "gpt-5.6-luna",
+      model: "gpt-6-luna",
       reasoningEffort: "low",
       verbosity: "medium",
     },
     qa: {
-      model: "gpt-5.6-luna",
+      model: "gpt-6-luna",
       reasoningEffort: "low",
       verbosity: "low",
     },
   },
   balanced: {
     summary: {
-      model: "gpt-5.6-terra",
+      model: "gpt-6-sol",
       reasoningEffort: "low",
       verbosity: "medium",
     },
     qa: {
-      model: "gpt-5.6-luna",
+      model: "gpt-6-luna",
       reasoningEffort: "low",
       verbosity: "low",
     },
   },
   quality: {
     summary: {
-      model: "gpt-5.6-sol",
+      model: "gpt-6-sol",
       reasoningEffort: "medium",
       verbosity: "medium",
     },
     qa: {
-      model: "gpt-5.6-luna",
+      model: "gpt-6-luna",
       reasoningEffort: "low",
       verbosity: "low",
     },

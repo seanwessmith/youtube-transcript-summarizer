@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-export const DATABASE_SCHEMA_VERSION = 2;
+export const DATABASE_SCHEMA_VERSION = 3;
 const MAX_DB_BACKUPS = 10;
 const backedUpDatabases = new Set<string>();
 
@@ -130,6 +130,32 @@ const migrateDatabase = (db: Database): void => {
         PRAGMA user_version = 2;
       `);
     })();
+    currentVersion = 2;
+  }
+
+  if (currentVersion < 3) {
+    db.transaction(() => {
+      db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS transcript_search USING fts5(
+          content_id UNINDEXED, chunk_index UNINDEXED,
+          start_word UNINDEXED, end_word UNINDEXED,
+          title, author, text, tokenize = 'unicode61'
+        );
+        CREATE TABLE IF NOT EXISTS transcript_search_indexed (
+          content_id TEXT PRIMARY KEY
+        );
+        CREATE TRIGGER IF NOT EXISTS transcript_search_delete AFTER DELETE ON content BEGIN
+          DELETE FROM transcript_search WHERE content_id = old.content_id;
+          DELETE FROM transcript_search_indexed WHERE content_id = old.content_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS transcript_search_update
+        AFTER UPDATE OF transcript, title, author, content_id ON content BEGIN
+          DELETE FROM transcript_search WHERE content_id = old.content_id;
+          DELETE FROM transcript_search_indexed WHERE content_id = old.content_id;
+        END;
+        PRAGMA user_version = 3;
+      `);
+    })();
   }
 };
 
@@ -141,9 +167,14 @@ export const openDatabase = (dbPath = resolveDatabasePath()): DatabaseHandle => 
   const db = new Database(resolvedPath);
   db.exec("PRAGMA foreign_keys = ON;");
   const database = { db, path: resolvedPath, hadExistingData };
-  backupDatabaseIfNeeded(database);
-  migrateDatabase(db);
-  return database;
+  try {
+    backupDatabaseIfNeeded(database);
+    migrateDatabase(db);
+    return database;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 };
 
 const pruneBackups = (dbPath: string): void => {
@@ -168,15 +199,23 @@ export const backupDatabaseIfNeeded = (database: DatabaseHandle): void => {
   }
 
   const backupDir = path.resolve(path.dirname(database.path), "db_backups");
-  fs.mkdirSync(backupDir, { recursive: true });
+  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   const extension = path.extname(database.path) || ".sqlite";
   const baseName = path.basename(database.path, extension);
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  database.db.exec("PRAGMA wal_checkpoint(FULL);");
-  fs.copyFileSync(
-    database.path,
-    path.join(backupDir, `${baseName}.${timestamp}${extension}`)
-  );
+  const backupPath = path.join(backupDir, `${baseName}.${timestamp}.${crypto.randomUUID()}${extension}`);
+  const temporaryPath = `${backupPath}.partial`;
+  try {
+    // SQLite reads a consistent snapshot, including committed WAL frames even
+    // when another reader prevents checkpointing them into the main file.
+    database.db.run("VACUUM INTO ?", [temporaryPath]);
+    fs.chmodSync(temporaryPath, 0o600);
+    const descriptor = fs.openSync(temporaryPath, "r");
+    try { fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+    fs.renameSync(temporaryPath, backupPath);
+  } finally {
+    fs.rmSync(temporaryPath, { force: true });
+  }
   backedUpDatabases.add(database.path);
   pruneBackups(database.path);
 };
