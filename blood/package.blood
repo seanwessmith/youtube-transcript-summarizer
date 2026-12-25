@@ -1,0 +1,8 @@
+Package {
+    name: "transcript"
+    entry: "transcript.main"
+    ffi: Ffi {
+        common: Link { c_sources: ["sqlite.c", "index.c"], libs: ["sqlite3"] }
+        symbols: ["yt_*", "exit", "getchar", "isatty", "getpid", "umask"]
+    }
+}

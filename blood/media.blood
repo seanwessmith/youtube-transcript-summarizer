@@ -1,0 +1,488 @@
+namespace transcript
+
+fn digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
+    }
+    true
+}
+
+fn identifier(s: str, punctuation: bool) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (punctuation && (c == 45 || c == 95))) { return false }
+    }
+    true
+}
+
+fn source_id(s: Session) -> str {
+    if s.kind == "youtube" { return s.id.clone() }
+    s.id[s.kind.len()+1..s.id.len()].clone()
+}
+
+fn canonical(kind: str, source: str) -> str {
+    match kind {
+        "youtube" => "https://www.youtube.com/watch?v=$source",
+        "vimeo" => "https://vimeo.com/$source",
+        "ispot" => "https://www.ispot.tv/ad/$source",
+        "x" => {
+            if source.starts_with("broadcast:") {
+                let b = source[10..source.len()].clone()
+                "https://x.com/i/broadcasts/$b"
+            } else { "https://x.com/i/status/$source" }
+        },
+        _ => "",
+    }
+}
+
+fn content_session(kind: str, source: str, input: str) -> Session {
+    let id = if kind == "youtube" { source.clone() } else { "$kind:$source" }
+    let lower = std.text.lower(input)
+    let url = if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("www.") { input.clone() } else { canonical(kind,source) }
+    Session { id: id, kind: kind.clone(), url: url }
+}
+
+fn parse_url(url: str) -> Session {
+    let input = url.trim()
+    if input.len() == 11 && identifier(input,true) { return content_session("youtube",input,input) }
+    if input.len() >= 6 && digits(input) { return content_session("vimeo",input,input) }
+    let plain = input.clone()
+    let lower = std.text.lower(input)
+    if lower.starts_with("https://") { plain = plain[8..plain.len()].clone() }
+    else if lower.starts_with("http://") { plain = plain[7..plain.len()].clone() }
+    let endhost = plain.find("/") ?? plain.len()
+    let query_start = plain.find("?") ?? plain.len()
+    let fragment_start = plain.find("#") ?? plain.len()
+    if query_start < endhost { endhost = query_start }
+    if fragment_start < endhost { endhost = fragment_start }
+    let hostport = plain[0..endhost].clone()
+    let host = std.text.lower(hostport[0..(hostport.find(":") ?? hostport.len())].clone())
+    if hostport.contains("@") { return Session {} }
+    if hostport.contains(":") {
+        let port = hostport[(hostport.find(":") ?? 0)+1..hostport.len()].clone()
+        if !digits(port) { return Session {} }
+    }
+    let tail = plain[endhost..plain.len()].clone()
+    let path = tail[0..(tail.find("?") ?? tail.len())].clone()
+    let path = path[0..(path.find("#") ?? path.len())].clone()
+    let parts = path.split("/")
+    if host == "youtu.be" {
+        if parts.len() > 1 && parts[1].len() == 11 && identifier(parts[1],true) { return content_session("youtube",parts[1],input) }
+    }
+    if host == "youtube.com" || host == "www.youtube.com" || host == "m.youtube.com" {
+        if tail.contains("?") {
+            let query = tail[(tail.find("?") ?? 0)+1..tail.len()].clone()
+            let query = query[0..(query.find("#") ?? query.len())].clone()
+            for param in query.split("&") {
+                if param.starts_with("v=") {
+                    let id = param[2..param.len()].clone()
+                    if id.len() == 11 && identifier(id,true) { return content_session("youtube",id,input) }
+                }
+            }
+        }
+        for i in 0..parts.len() {
+            if (parts[i] == "embed" || parts[i] == "shorts" || parts[i] == "live") && i+1 < parts.len() {
+                let id = parts[i+1].clone()
+                if id.len() == 11 && identifier(id,true) { return content_session("youtube",id,input) }
+            }
+        }
+    }
+    if host == "vimeo.com" || host == "www.vimeo.com" {
+        for p in parts { if digits(p) { return content_session("vimeo",p,input) } }
+    }
+    if host == "player.vimeo.com" {
+        for i in 0..parts.len() {
+            if parts[i] == "video" && i+1 < parts.len() && digits(parts[i+1]) { return content_session("vimeo",parts[i+1],input) }
+        }
+    }
+    if host == "ispot.tv" || host == "www.ispot.tv" {
+        if parts.len() >= 3 && parts.len() <= 5 && parts[1] == "ad" && identifier(parts[2],false) {
+            if parts.len() == 5 && parts[4] != "" { return Session {} }
+            return content_session("ispot",parts[2],input)
+        }
+    }
+    if host == "x.com" || host == "www.x.com" || host == "twitter.com" || host == "www.twitter.com" || host == "mobile.twitter.com" {
+        if parts.len() >= 3 && parts[1] == "i" && parts[2] == "broadcasts" {
+            if (parts.len() == 4 || (parts.len() == 5 && parts[4] == "")) && parts[3].len() == 13 && identifier(parts[3],false) {
+                return content_session("x","broadcast:${parts[3]}",input)
+            }
+            return Session {}
+        }
+        for i in 0..parts.len() {
+            if (parts[i] == "status" || parts[i] == "statuses") && i+1 < parts.len() && parts[i+1].len() >= 10 && digits(parts[i+1]) { return content_session("x",parts[i+1],input) }
+        }
+    }
+    Session {}
+}
+
+test "provider identities and private URLs" {
+    assert parse_url("dQw4w9WgXcQ").id == "dQw4w9WgXcQ"
+    assert parse_url("https://youtu.be/dQw4w9WgXcQ?t=12").id == "dQw4w9WgXcQ"
+    assert parse_url("youtube.com/shorts/dQw4w9WgXcQ").id == "dQw4w9WgXcQ"
+    assert parse_url("https://player.vimeo.com/video/1194116856").id == "vimeo:1194116856"
+    assert parse_url("https://vimeo.com/1194116856?h=private").url == "https://vimeo.com/1194116856?h=private"
+    assert parse_url("https://www.ispot.tv/ad/AZdR/example").id == "ispot:AZdR"
+    assert parse_url("https://twitter.com/i/web/status/2068710558975590739").id == "x:2068710558975590739"
+    assert parse_url("https://www.x.com/i/broadcasts/1AGRnZvqoEVGl/").id == "x:broadcast:1AGRnZvqoEVGl"
+    assert parse_url("https://x.com/i/broadcasts/1AGRnZvqoEVGl/extra").id == ""
+    assert parse_url("https://example.com/watch?v=dQw4w9WgXcQ").id == ""
+}
+
+fn strip_tags(line: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == 60 {
+            let rest = line[i..line.len()].clone()
+            let end = rest.find(">") ?? 0
+            if end > 0 { out.push(" "); i += end+1; continue }
+        }
+        let end = i+1
+        while end < line.len() && !line.is_char_boundary(end) { end += 1 }
+        out.push(line[i..end])
+        i = end
+    }
+    out
+}
+
+fn cue_text(raw: str) -> str {
+    let rolling = raw.contains("<00:") || raw.contains("<01:") || raw.contains("<02:")
+    let words: Vec<str> = []
+    let in_cue = false
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.contains("-->") { in_cue = true; continue }
+        if trimmed == "" { in_cue = false; continue }
+        if !in_cue { continue }
+        let current: Vec<str> = []
+        for word in strip_tags(trimmed).split(" ") {
+            if word != "" { current.push(word.clone()) }
+        }
+        let overlap: u64 = 0
+        if rolling {
+            let n = current.len()
+            while n > 0 && n > words.len() { n -= 1 }
+            while n > 0 {
+                let same = true
+                for j in 0..n {
+                    if words[words.len()-n+j] != current[j] { same = false; break }
+                }
+                if same { overlap = n; break }
+                n -= 1
+            }
+        }
+        for j in overlap..current.len() { words.push(current[j].clone()) }
+    }
+    std.text.join(words," ")
+}
+
+fn media_setting(name: str, fallback: str) -> str needs { Native } {
+    let value = env(name).trim()
+    if value == "" { fallback } else { value }
+}
+
+fn media_tool(name: str) -> str needs { Native } {
+    if name.contains("/") { return name.clone() }
+    let found = shell("command -v ${quote(name)} 2>/dev/null").trim()
+    if found != "" { return found }
+    for dir in ["${env("HOME")}/.darkbloom/bin", "/opt/homebrew/bin", "/usr/local/bin"] {
+        let candidate = "$dir/$name"
+        if success("test -x ${quote(candidate)}") { return candidate }
+    }
+    name.clone()
+}
+
+fn media_auth() -> str needs { Native } {
+    let browser = env("YTDLP_COOKIES_FROM_BROWSER").trim()
+    let file = env("YTDLP_COOKIES_FILE").trim()
+    if browser != "" && file != "" { return "invalid" }
+    if browser != "" { return " --cookies-from-browser ${quote(browser)}" }
+    if file != "" { return " --cookies ${quote(file)}" }
+    ""
+}
+
+fn caption_tracks(meta: str, language: str, automatic: bool) -> str {
+    let field = if automatic { "$.automatic_captions" } else { "$.subtitles" }
+    let tracks = json_get(meta,field)
+    if !tracks.starts_with("{") { return "" }
+    let bytes = std.bytes.of_str(tracks)
+    let cursor = std.json.Cursor.new(bytes)
+    let exact = ""
+    let regional: Vec<str> = []
+    while true {
+        let .Some(entry) = cursor.next_field() ?? .None else { break }
+        let key = entry.key_str() ?? ""
+        let values = entry.value
+        if !((values.next_elem() ?? .None) is .Some(_)) { continue }
+        if key == language { exact = "$key\n" }
+        else if !language.contains("-") && key.starts_with("$language-") { regional.push(key) }
+    }
+    regional.sort()
+    exact.push(std.text.join(regional,"\n"))
+    exact
+}
+
+test "provided captions prefer exact language then regions" {
+    let meta = "{\"subtitles\":{\"en-US\":[1],\"en\":[2],\"en-GB\":[],\"es\":[3]}}"
+    assert caption_tracks(meta,"en",false).trim() == "en\nen-US"
+    assert caption_tracks(meta,"en-US",false).trim() == "en-US"
+    assert caption_tracks(meta,"en",true) == ""
+}
+
+fn media_error(detail: str) -> str {
+    let lower = std.text.lower(detail)
+    if lower.contains("sign in to confirm") { return "YouTube requires browser verification. Complete verification in your browser and set YTDLP_COOKIES_FROM_BROWSER or YTDLP_COOKIES_FILE." }
+    if lower.contains("live event will begin") { return "Cannot process upcoming live streams. Wait until the stream has finished." }
+    if lower.contains("this video is unavailable") { return "Video is unavailable or private." }
+    for line in detail.lines() { if line.trim() != "" { return line.trim() } }
+    "unknown process failure"
+}
+
+fn captions(s: Session) -> str needs { Native } {
+    let auth = media_auth()
+    if auth == "invalid" { warn("Set only one of YTDLP_COOKIES_FROM_BROWSER or YTDLP_COOKIES_FILE."); return "\x01" }
+    let tool = quote(media_tool(media_setting("YTDLP_BIN","yt-dlp")))
+    let base = "${tool}${auth} --no-warnings --skip-download"
+    let meta = temp("captions.json")
+    let err = temp("captions.err")
+    let run = "${base} --dump-single-json -- ${quote(s.url)} >${quote(meta)} 2>${quote(err)}"
+    if !success(run) {
+        let detail = file_read(err)
+        let lower = std.text.lower(detail)
+        if lower.contains("there are no subtitles") || lower.contains("has no subtitles") { return "" }
+        warn("yt-dlp caption fetch failed: ${media_error(detail)}")
+        return "\x01"
+    }
+    let metadata = file_read(meta)
+    if !json_get(metadata,"$").starts_with("{") { warn("Invalid yt-dlp metadata."); return "\x01" }
+    let language = media_setting("TRANSCRIPT_LANGUAGE","en")
+    for automatic in [false,true] {
+        let tracks = caption_tracks(metadata,language,automatic)
+        for track in tracks.lines() {
+            let lang = track.trim()
+            if lang == "" || !lang.is_char_boundary(lang.len()) { continue }
+            let folder = temp("captions")
+            if !success("rm -rf ${quote(folder)} && mkdir -m 700 ${quote(folder)}") { warn("Cannot prepare caption directory"); return "\x01" }
+            let flags = if automatic { " --write-auto-sub --no-write-sub" } else { " --write-sub --no-write-auto-sub" }
+            let cmd = "${base}${flags} --sub-lang ${quote(lang)} --sub-format vtt -o ${quote("${folder}/%(id)s.%(ext)s")} -- ${quote(s.url)} >${quote(err)} 2>&1"
+            if !success(cmd) {
+                let detail = file_read(err)
+                let lower = std.text.lower(detail)
+                if (lower.contains("unable to download video subtitles") && lower.contains("http error 429")) || lower.contains("no subtitles") || lower.contains("not available") { continue }
+                warn("yt-dlp caption fetch failed: ${media_error(detail)}")
+                return "\x01"
+            }
+            let path = shell("find ${quote(folder)} -type f -name '*.vtt' | sort | head -n 1").trim()
+            if path != "" {
+                let text = cue_text(file_read(path))
+                if text != "" { return text }
+            }
+        }
+    }
+    ""
+}
+
+fn media_title(s: Session) -> str needs { Native } {
+    let source = source_id(s)
+    let label = match s.kind { "youtube" => "YouTube", "vimeo" => "Vimeo", "x" => "X", "ispot" => "iSpot", _ => "Video" }
+    if s.kind == "ispot" { return "$label ad $source" }
+    let fallback = "$label video $source"
+    let endpoint = match s.kind {
+        "youtube" => "https://www.youtube.com/oembed",
+        "vimeo" => "https://vimeo.com/api/oembed.json",
+        "x" => "https://publish.twitter.com/oembed",
+        _ => "",
+    }
+    if endpoint == "" { return fallback }
+    let url = canonical(s.kind,source)
+    let output = shell("curl -q -fsS --max-time 10 --get --data-urlencode ${quote("url=$url")} --data-urlencode format=json ${quote(endpoint)} 2>/dev/null")
+    if output == "" { return fallback }
+    let title = json_get(output,"$.title").trim()
+    if title != "" { return title }
+    let author = json_get(output,"$.author_name").trim()
+    if author != "" { return author }
+    fallback
+}
+
+test "caption cleanup preserves text and removes rolling overlap" {
+    assert cue_text("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Speaker>First line</v>\n\n00:00:02.000 --> 00:00:03.000\nSecond <c>line</c>\n") == "First line Second line"
+    assert cue_text("00:00:01.000 --> 00:00:02.000\nThis<00:00:01.100><c> is</c> the story\n\n00:00:02.000 --> 00:00:03.000\nis the story of Troy\n") == "This is the story of Troy"
+}
+
+fn sha_file(path: str) -> str needs { Native } {
+    let result = shell("/usr/bin/shasum -a 256 < ${quote(path)} 2>/dev/null").trim()
+    if result == "" { return "" }
+    result.split(" ")[0].clone()
+}
+
+fn sha_text(value: str) -> str needs { Native } {
+    let result = shell("printf %s ${quote(value)} | /usr/bin/shasum -a 256").trim()
+    if result == "" { return "" }
+    result.split(" ")[0].clone()
+}
+
+// shlock uses an atomic link and checks the owning process for stale locks.
+fn cache_lock(dir: str) -> bool needs { Native } {
+    success("/usr/bin/shlock -f ${quote("${dir}/.lock")} -p ${Posix.pid()} 2>/dev/null")
+}
+
+fn cache_unlock(dir: str) needs { Native } {
+    let lock = "${dir}/.lock"
+    if file_read(lock).trim() == "${Posix.pid()}" {
+        let _ = success("/bin/rm -f ${quote(lock)}")
+    }
+}
+
+fn media_command(command: str, label: str) -> bool needs { Native } {
+    let log = temp("media-tool.log")
+    if success("${command} >${quote(log)} 2>&1") { return true }
+    warn("${label}: ${media_error(file_read(log))}")
+    false
+}
+
+fn transcribe_chunks(dir: str, url: str, language: str, model: str, whisper: str, ffmpeg: str, auth: str) -> str needs { Native } {
+    let chunks = "${dir}/chunks"
+    let download = "${dir}/download"
+    let ready = "${dir}/ready"
+    let work = "${dir}/work"
+    if !success("test -f ${quote(ready)}") {
+        if !success("/bin/rm -rf ${quote(chunks)} ${quote(work)} && /bin/mkdir -m 700 ${quote(chunks)} && /bin/mkdir -p -m 700 ${quote(download)}") { return "" }
+        let audio = shell("find ${quote(download)} -type f -name 'audio.*' ! -name '*.part' | sort | head -n 1").trim()
+        if audio == "" {
+            let ytdlp = media_tool(media_setting("YTDLP_BIN","yt-dlp"))
+            let fragments = media_setting("YTDLP_CONCURRENT_FRAGMENTS","8")
+            let fragment_count = if digits(fragments) && fragments.len() <= 2 && fragments != "0" && fragments != "00" {
+                let n = std.num.parse_u64(fragments) ?? 8
+                if n > 16 { "16" } else { fragments }
+            } else { "8" }
+            let cmd = "${quote(ytdlp)}${auth} --no-warnings --concurrent-fragments ${fragment_count} -f 'bestaudio[abr<=80]/bestaudio/best' -o ${quote("${download}/audio.%(ext)s")} -- ${quote(url)}"
+            if !media_command(cmd,"yt-dlp audio download failed") { return "" }
+            audio = shell("find ${quote(download)} -type f -name 'audio.*' ! -name '*.part' | sort | head -n 1").trim()
+        }
+        if audio == "" { warn("yt-dlp did not produce an audio file."); return "" }
+        let ext = shell("/usr/bin/basename ${quote(audio)}").trim()
+        let suffix = ext.split(".")
+        if suffix.len() < 2 || !identifier(suffix[suffix.len()-1],false) { return "" }
+        let template = "${chunks}/chunk_%06d.${suffix[suffix.len()-1]}"
+        let cmd = "${quote(ffmpeg)} -y -hide_banner -loglevel error -i ${quote(audio)} -map 0:a:0 -vn -f segment -segment_time 600 -c:a copy ${quote(template)}"
+        if !media_command(cmd,"ffmpeg audio segmentation failed") { return "" }
+        let list = shell("find ${quote(chunks)} -type f -name 'chunk_*' | sort")
+        if list.trim() == "" { warn("ffmpeg produced no audio chunks."); return "" }
+        for chunk in list.lines() {
+            let hash = sha_file(chunk)
+            if hash == "" { return "" }
+            file_write("${chunk}.sha",hash)
+        }
+        file_write(ready,"ready")
+        let _ = success("/bin/rm -rf ${quote(download)}")
+    }
+    // Completed audio can be removed, so the checksum files form the manifest.
+    let manifest = shell("find ${quote(chunks)} -type f -name 'chunk_*.sha' | sort")
+    if manifest.trim() == "" { warn("The transcription cache has no chunk manifest."); return "" }
+    let parts: Vec<str> = []
+    let index: u64 = 0
+    for entry in manifest.lines() {
+        if !entry.ends_with(".sha") { continue }
+        let chunk = entry[0..entry.len()-4].clone()
+        index += 1
+        if !success("test -f ${quote("${chunk}.done")}") {
+            let expected = file_read(entry).trim()
+            if expected == "" || sha_file(chunk) != expected { warn("Cached audio chunk changed: $chunk"); return "" }
+            if !success("/bin/rm -rf ${quote(work)} && /bin/mkdir -m 700 ${quote(work)}") { return "" }
+            let wav = "${work}/audio.wav"
+            let output = "${work}/transcript"
+            if !media_command("${quote(ffmpeg)} -y -hide_banner -loglevel error -i ${quote(chunk)} -ar 16000 -ac 1 ${quote(wav)}","ffmpeg WAV conversion failed") { return "" }
+            if !media_command("${quote(whisper)} --flash-attn --no-prints --output-txt --output-file ${quote(output)} --language ${quote(language)} --model ${quote(model)} --file ${quote(wav)}","Whisper transcription failed") { return "" }
+            if !success("test -f ${quote("${output}.txt")}") { warn("Whisper did not produce a chunk transcript."); return "" }
+            let staging = "${chunk}.txt.tmp"
+            if !success("/bin/cp ${quote("${output}.txt")} ${quote(staging)} && /bin/mv ${quote(staging)} ${quote("${chunk}.txt")} && /usr/bin/touch ${quote("${chunk}.done")}") { return "" }
+        }
+        let text = file_read("${chunk}.txt").trim()
+        if text != "" { parts.push(text) }
+        let _ = success("/bin/rm -f ${quote(chunk)}")
+        warn("Transcribed chunk $index")
+    }
+    let _ = success("/bin/rm -rf ${quote(work)}")
+    std.text.join(parts,"\n\n").trim()
+}
+
+fn whisper_transcript(s: Session) -> str needs { Native } {
+    let auth = media_auth()
+    if auth == "invalid" { warn("Set only one of YTDLP_COOKIES_FROM_BROWSER or YTDLP_COOKIES_FILE."); return "" }
+    let ffmpeg = media_tool(media_setting("FFMPEG_BIN","ffmpeg"))
+    let whisper = media_tool(media_setting("WHISPER_CLI_BIN","${project_root()}/whisper.cpp/build/bin/whisper-cli"))
+    let model = media_setting("WHISPER_MODEL_PATH","${project_root()}/whisper.cpp/models/ggml-large-v3-turbo.bin")
+    let language = media_setting("TRANSCRIPT_LANGUAGE","en")
+    if !success("test -x ${quote(ffmpeg)}") && !success("command -v ${quote(ffmpeg)} >/dev/null") { warn("ffmpeg binary not found: $ffmpeg"); return "" }
+    if !success("test -x ${quote(whisper)}") { warn("Whisper CLI binary not found: $whisper"); return "" }
+    let model_hash = sha_file(model)
+    if model_hash == "" { warn("Whisper model not found: $model"); return "" }
+    let tool_info = shell("/usr/bin/stat -f '%z:%m' ${quote(whisper)} 2>/dev/null").trim()
+    let identity = "${json_escape(s.url)}:${json_escape(language)}:${model_hash}:${json_escape(whisper)}:${tool_info}:bestaudio[abr<=80]/bestaudio/best"
+    let key = sha_text(identity)
+    if key == "" { return "" }
+    let root = media_setting("TRANSCRIPTION_CACHE_DIR","${env("HOME")}/.cache/youtube-transcript-summarizer/transcriptions")
+    let dir = "${root}/${key}"
+    if !success("/bin/mkdir -p -m 700 ${quote(dir)} && /bin/chmod 700 ${quote(root)} ${quote(dir)}") { warn("Cannot create transcription cache."); return "" }
+    if !cache_lock(dir) { warn("This video transcription is already running in another process."); return "" }
+    let generation = "${dir}/generation"
+    if !success("test -f ${quote(generation)}") {
+        let uuid = shell("/usr/bin/uuidgen").trim()
+        if uuid == "" { cache_unlock(dir); return "" }
+        file_write(generation,uuid)
+    }
+    let text = transcribe_chunks(dir,s.url,language,model,whisper,ffmpeg,auth)
+    if text != "" {
+        file_write(temp("media.ack"),"${dir}\n${file_read(generation).trim()}")
+    }
+    cache_unlock(dir)
+    text
+}
+
+fn acquire(input: Session) -> Session needs { Native } {
+    if input.id == "" { return Session {} }
+    let _ = success("/bin/rm -f ${quote(temp("media.ack"))}")
+    let text = captions(input)
+    if text == "\x01" { return Session {} }
+    if text == "" { text = whisper_transcript(input) }
+    if text.trim() == "" { return Session {} }
+    let result = input.clone()
+    result.text = text
+    result.title = media_title(input)
+    result
+}
+
+fn acknowledge(s: Session) needs { Native } {
+    let pointer = temp("media.ack")
+    let info = file_read(pointer).lines()
+    if info.len() < 2 { return }
+    let dir = info[0].clone()
+    let generation = info[1].clone()
+    if dir == "" || generation == "" || !cache_lock(dir) { warn("Saved transcript, but could not clear the resume cache."); return }
+    if file_read("${dir}/generation").trim() == generation {
+        let _ = success("/bin/rm -rf ${quote("${dir}/chunks")} ${quote("${dir}/download")} ${quote("${dir}/work")} && /bin/rm -f ${quote("${dir}/ready")} ${quote("${dir}/generation")}")
+    }
+    cache_unlock(dir)
+    let _ = success("/bin/rm -f ${quote(pointer)}")
+}
+
+fn media_doctor() -> bool needs { Native } {
+    let checks = [
+        ("yt-dlp",media_tool(media_setting("YTDLP_BIN","yt-dlp"))," --version"),
+        ("ffmpeg",media_tool(media_setting("FFMPEG_BIN","ffmpeg"))," -version"),
+        ("Whisper CLI",media_tool(media_setting("WHISPER_CLI_BIN","${project_root()}/whisper.cpp/build/bin/whisper-cli")),"")
+    ]
+    let ok = true
+    for item in checks {
+        let binary = item.1
+        let exists = if item.2 == "" { success("test -x ${quote(binary)}") } else { success("${quote(binary)}${item.2} >/dev/null 2>&1") }
+        say("${item.0}: ${if exists { "OK" } else { "missing" }} ($binary)\n")
+        if !exists { ok = false }
+    }
+    let model = media_setting("WHISPER_MODEL_PATH","${project_root()}/whisper.cpp/models/ggml-large-v3-turbo.bin")
+    let exists = success("test -f ${quote(model)}")
+    say("Whisper model: ${if exists { "OK" } else { "missing" }} ($model)\n")
+    ok && exists && media_auth() != "invalid"
+}

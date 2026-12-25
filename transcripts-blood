@@ -1,0 +1,15 @@
+#!/bin/sh
+# Build the independent Blood executable only when its sources change.
+set -eu
+root=$(CDPATH= cd "$(dirname "$0")" && pwd)
+binary="$root/bin/transcripts-blood"
+export TRANSCRIPTS_ROOT="$root"
+if [ "${BLOOD_REBUILD:-0}" = 1 ] || [ ! -x "$binary" ] || [ -n "$(find "$root/transcripts-blood" "$root"/blood/*.blood "$root"/blood/*.c -type f -newer "$binary" -print -quit)" ]; then
+    (
+        compiler=${BLOOD_BIN:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
+        mkdir -p "$root/bin"
+        cd "$root/blood"
+        "$compiler" build -o "$binary" >&2
+    )
+fi
+exec "$binary" "$@"

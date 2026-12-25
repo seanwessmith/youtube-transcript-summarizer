@@ -1,0 +1,93 @@
+namespace transcript
+
+// The terminal is restored before any network request or line-based prompt.
+struct Selection { action: str = "", value: str = "" }
+
+fn picker_input(rows: Vec<Session>) -> Selection needs { Native } {
+    let input = ""
+    let pos: u64 = 0
+    let choices: Vec<Selection> = []
+    let labels: Vec<str> = []
+    let dirty = true
+    let previous: u64 = 0
+    while true {
+        if dirty {
+            labels.clear()
+            choices.clear()
+            let query = input.trim()
+            if query != "" && parse_url(query).id != "" {
+                labels.push("Process URL: $query")
+                choices.push(Selection { action: "url", value: query.clone() })
+            } else {
+                if query == "" {
+                    labels.push("Start new session")
+                    choices.push(Selection { action: "new" })
+                }
+                let matches: Vec<str> = []
+                if query != "" { matches = db_matches(query) }
+                for row in rows {
+                    if query == "" || matches.contains(row.id) || std.text.lower(row.title).contains(std.text.lower(query)) {
+                        let label = if row.title == "" { row.id.clone() } else { row.title.clone() }
+                        labels.push("$label (${row.kind})")
+                        choices.push(Selection { action: "saved", value: row.id.clone() })
+                    }
+                }
+                if query != "" {
+                    labels.push("Search by meaning: $query")
+                    choices.push(Selection { action: "find", value: query.clone() })
+                }
+            }
+            pos = 0
+            dirty = false
+        }
+        let start = if pos > 9 { pos-9 } else { 0 }
+        let end = std.num.min(start+10, labels.len())
+        let view_text = "\r\u{1b}[J"
+        if previous > 0 { view_text = "\r\u{1b}[${previous}A\u{1b}[J" }
+        view_text.push("Paste a URL or search saved transcripts: $input")
+        for j in start..end {
+            let prefix = if j == pos { "› " } else { "  " }
+            let label = labels[j].replace("\n"," ").replace("\r"," ").replace("\u{1b}","")
+            view_text.push("\r\n$prefix${label[0..label.floor_char_boundary(std.num.min(label.len(),72))]}")
+        }
+        say(view_text)
+        previous = end-start
+        let c = Posix.getchar()
+        if c < 0 || c == 3 || c == 4 { return Selection {} }
+        if c == 10 || c == 13 { return Selection { action: choices[pos].action.clone(), value: choices[pos].value.clone() } }
+        if c == 27 {
+            if Posix.getchar() == 91 {
+                let arrow = Posix.getchar()
+                if arrow == 65 { pos = (pos+choices.len()-1) % choices.len() }
+                if arrow == 66 { pos = (pos+1) % choices.len() }
+            }
+            continue
+        }
+        if c == 21 { input = "" }
+        else if c == 127 || c == 8 {
+            if input.len() > 0 { input = input[0..input.floor_char_boundary(input.len()-1)].clone() }
+        } else if c >= 32 {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_byte(c.to_u8())
+            let count: u64 = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+            for j in 1..count { bytes.push_byte(Posix.getchar().to_u8()) }
+            input.push(bytes.to_str() ?? "")
+        }
+        dirty = true
+    }
+    Selection {}
+}
+
+fn pick() -> Selection needs { Native } {
+    let rows = db_list()
+    let fd = std.os.from_raw(0)
+    let result = try {
+        let mode = std.sys.Tty.raw_mode(fd)?
+        let choice = picker_input(rows)
+        std.sys.Tty.restore(fd,mode)?
+        say("\n")
+        choice
+    } catch { std.sys.IoError { .. } => { warn("Could not configure the terminal"); Selection {} } }
+    let _ = std.os.into_raw(move fd)
+    result
+}

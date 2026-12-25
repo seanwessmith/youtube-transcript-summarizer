@@ -1,0 +1,50 @@
+namespace transcript
+
+extern service Index {
+    fn add(id: [u8], title: [u8], author: [u8], text: [u8]) -> i32 = "yt_index_add"
+}
+
+// Hold the write reservation while reading and indexing each batch. This
+// prevents another client from changing a source between decoding and commit.
+// Schema-v3 triggers invalidate the index when the source changes later.
+fn db_index() -> bool needs { Native, Index } {
+    while true {
+        if !db_exec("BEGIN IMMEDIATE;") { return false }
+        let pending = sql_native("SELECT json_object('id',content_id,'title',coalesce(title,''),'author',coalesce(author,'')) FROM content WHERE NOT EXISTS(SELECT 1 FROM transcript_search_indexed i WHERE i.content_id=content.content_id) LIMIT 25;",true)
+        let rows = match pending {
+            .Some(value) => value,
+            .None => { let _ = db_exec("ROLLBACK;"); return false },
+        }
+        if rows.trim() == "" {
+            return db_exec("COMMIT;")
+        }
+        for line in rows.lines() {
+            if line.trim() == "" { continue }
+            let row = std.json.decode<DbRow>(line) ?? DbRow {}
+            if row.id == "" {
+                let _ = db_exec("ROLLBACK;")
+                return false
+            }
+            let .Some(raw) = sql_blob(row.id) else {
+                let _ = db_exec("ROLLBACK;")
+                return false
+            }
+            let size = raw.len()
+            let decoded = unpack_bytes(raw)
+            if size > 0 && decoded == "" {
+                let _ = db_exec("ROLLBACK;")
+                return false
+            }
+            let status = Index.add(std.bytes.of_str(row.id),std.bytes.of_str(row.title),std.bytes.of_str(row.author),std.bytes.of_str(decoded))
+            if status != 0 {
+                let _ = db_exec("ROLLBACK;")
+                return false
+            }
+        }
+        if !db_exec("COMMIT;") {
+            let _ = db_exec("ROLLBACK;")
+            return false
+        }
+    }
+    true
+}

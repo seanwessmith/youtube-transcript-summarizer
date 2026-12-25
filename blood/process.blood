@@ -1,0 +1,82 @@
+namespace transcript
+
+fn failure(message: str) -> i32 needs { Native } {
+    warn("Error: $message")
+    -1
+}
+
+fn process(input: Session, force: bool) -> Session needs { Native } {
+    if input.id == "" { warn("Provide a valid YouTube, Vimeo, X or iSpot URL"); return Session {} }
+    if !force {
+        let cached = db_get(input.id)
+        if cached.id != "" { return cached }
+    }
+    if env("OPENAI_API_KEY") == "" { warn("OPENAI_API_KEY is required for a new summary"); return Session {} }
+    let s = acquire(input)
+    if s.text.trim() == "" { warn("No transcript was retrieved"); return Session {} }
+    file_write(temp("last-metrics"),"")
+    let summary = summarize(s.text)
+    if summary.trim() == "" { warn("Summary failed. Previous session preserved."); return Session {} }
+    s.summary = summary
+    if !db_save(s,force) { warn("Could not save the new session"); return Session {} }
+    acknowledge(s)
+    s
+}
+
+fn output_root(id: str) -> str needs { Native } {
+    let safe = id.replace("/","_")
+    "${env("HOME")}/.codex/youtube-transcripts/$safe"
+}
+
+fn raw_export(dir: str, text: str) -> str needs { Native } {
+    if text.trim() == "" || !ensure_dir(dir) { return "" }
+    let suffix = std.text.to_hex(std.sys.Random.bytes(16) ?? [])
+    if suffix == "" { return "" }
+    let path = "$dir/transcript-$suffix.txt"
+    // Create exclusively and check both write and close before acknowledging media.
+    let fd = try { std.sys.Fs.open(path,.CreateNew)? }
+        catch { std.sys.IoError { .. } => { return "" } }
+    let written = try { std.sys.Fs.write_all(fd,std.bytes.of_str(text))?; true }
+        catch { std.sys.IoError { .. } => false }
+    let closed = try { std.sys.Fs.close(move fd)?; true }
+        catch { std.sys.IoError { .. } => false }
+    if written && closed { return path }
+    warn("Incomplete export: $path")
+    ""
+}
+
+fn run_audit(s: Session, topic: str, dir: str) -> str needs { Native } {
+    if env("OPENAI_API_KEY") == "" { warn("OPENAI_API_KEY is required for an audit"); return "" }
+    let path = "$dir/audits"
+    if !success("/bin/mkdir -p ${quote(path)}") { return "" }
+    let output = audit(s,topic,path)
+    if output == "" { return "" }
+    let report = file_read(output)
+    say("$report\nSaved audit: $output\n")
+    report
+}
+
+fn raw(req: Request) -> i32 needs { Native } {
+    let s = parse_url(req.value)
+    if s.id == "" { return failure("Invalid video URL") }
+    let fetched = false
+    if req.file != "" {
+        s.text = file_read(req.file)
+        s.title = s.id.clone()
+    } else {
+        let cached = db_get(s.id)
+        if cached.text != "" { s = cached } else { s = acquire(s); fetched = true }
+    }
+    let dir = if req.dir == "" { output_root(s.id) } else { req.dir.clone() }
+    let path = raw_export(dir,s.text)
+    if path == "" { return failure("Could not export a nonempty UTF-8 transcript") }
+    if fetched { acknowledge(s) }
+    say("Transcript saved: $path\n")
+    if req.topic != "" && run_audit(s,req.topic,dir) == "" { return -1 }
+    0
+}
+
+test "unverified exact quotations are omitted" {
+    assert validateQuotes("## Exact Quotes\n- “made up”\n## Items","real") == "## Exact Quotes\n- None\n## Items"
+    assert validateQuotes("## Exact Quotes\n- “real”","it is real").contains("real")
+}

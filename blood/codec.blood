@@ -1,0 +1,18 @@
+namespace transcript
+
+fn unpack_bytes(raw: Vec<u8>) -> str {
+    if raw.len() >= 2 && raw[0] == 31 && raw[1] == 139 {
+        let bytes = std.compress.gzip.decompress(raw, 268435456) ?? []
+        return std.text.from_utf8_slice(bytes) ?? ""
+    }
+    std.text.from_utf8_slice(raw) ?? ""
+}
+
+fn pack_transcript(text: str) -> Vec<u8> {
+    std.compress.gzip.compress(std.bytes.of_str(text))
+}
+
+test "gzip and legacy plain text" {
+    assert unpack_bytes(std.bytes.of_str("café")) == "café"
+    assert unpack_bytes(pack_transcript("日本語 and café")) == "日本語 and café"
+}

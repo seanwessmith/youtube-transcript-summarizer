@@ -1,0 +1,80 @@
+namespace transcript
+
+fn html_escape(value: str) -> str {
+    value.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;")
+}
+
+fn display(s: Session) needs { Native } {
+    let title = if s.title == "" { s.id.clone() } else { s.title.clone() }
+    say("$title\n────────────────────────────────────────\nBased on the stored transcript. Not independently fact-checked.\n")
+    for line in validateQuotes(s.summary,s.text).lines() {
+        if line.starts_with("## ") { say("\n${line[3..line.len()]}\n") }
+        else if line.starts_with("- ") { say("  • ${line[2..line.len()]}\n") }
+        else { say("$line\n") }
+    }
+}
+
+fn html_summary(s: Session) -> str {
+    let title = html_escape(s.title)
+    let page = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>$title</title><style>body{max-width:42rem;margin:6vh auto;padding:0 5%;font:18px/1.6 system-ui;color:#202d34}h1,h2{line-height:1.2}h2{margin-top:2em;font-size:1.22em}small{color:#57656a}li{margin:.5em 0}</style><main><h1>$title</h1><small>Based on the stored transcript. Not independently fact-checked.</small>"
+    let list = false
+    for line in validateQuotes(s.summary,s.text).lines() {
+        if !line.starts_with("- ") && list { page.push("</ul>"); list = false }
+        if line.starts_with("## ") { page.push("<h2>${html_escape(line[3..line.len()].clone())}</h2>") }
+        else if line.starts_with("- ") {
+            if !list { page.push("<ul>"); list = true }
+            page.push("<li>${html_escape(line[2..line.len()].clone())}</li>")
+        } else if line != "" { page.push("<p>${html_escape(line)}</p>") }
+    }
+    if list { page.push("</ul>") }
+    if s.url.starts_with("https://") || s.url.starts_with("http://") {
+        page.push("<p><a href=\"${html_escape(s.url)}\">Source video</a></p>")
+    }
+    page.push("</main></html>")
+    page
+}
+
+fn export_session(s: Session, kind: str) needs { Native } {
+    let date = shell("/bin/date -u +%Y-%m-%d").trim()
+    let base = s.id.replace("/","_").replace(":","_")
+    let path = ""
+    let data = ""
+    if kind == "txt" {
+        path = raw_export(output_root(s.id),s.text)
+    } else if kind == "open" || kind == "html" {
+        path = "${base}_summary_$date.html"
+        if kind == "open" {
+            let dir = shell("/usr/bin/mktemp -d /tmp/summary.XXXXXXXX").trim()
+            if dir == "" { warn("Could not create a preview directory"); return }
+            path = "$dir/summary.html"
+        }
+        data = html_summary(s)
+    } else if kind == "md" || kind == "json" {
+        let rows = db_history(s.id)
+        if rows.len() == 0 { warn("No questions to export"); return }
+        path = "${base}_qa_$date.$kind"
+        let parts: Vec<str> = []
+        for row in rows {
+            if kind == "json" {
+                parts.push("{\"question\":${json_escape(row.question)},\"answer\":${json_escape(row.answer)},\"created_at\":${json_escape(row.created)}}")
+            } else {
+                parts.push("## ${row.question}\n\n${row.answer}\n")
+            }
+        }
+        if kind == "json" {
+            data = "{\"title\":${json_escape(s.title)},\"content_id\":${json_escape(s.id)},\"exported_at\":\"$date\",\"qa\":[${std.text.join(parts,",")}]}"
+        } else { data = "# Q&A Export: ${s.title}\n\n${std.text.join(parts,"\n")}" }
+    } else { warn("Unknown export format"); return }
+    if path == "" { warn("Export failed"); return }
+    if data != "" {
+        file_write(path,data)
+        if file_read(path) != data { warn("Export failed"); return }
+    }
+    say("Saved: $path\n")
+    if kind == "open" && !success("/usr/bin/open ${quote(path)}") { warn("Could not open the preview") }
+}
+
+test "export escapes untrusted markup" {
+    let html = html_summary(Session { title: "<script>", summary: "- </li><img>", url: "javascript:bad" })
+    assert !html.contains("<script>") && !html.contains("<img>") && !html.contains("javascript:")
+}

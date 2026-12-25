@@ -1,0 +1,238 @@
+namespace transcript
+struct Request {
+    action: str = "pick"
+    value: str = ""
+    topic: str = ""
+    file: str = ""
+    dir: str = ""
+    raw: bool = false
+    error: str = ""
+}
+
+fn option(name: str) -> str {
+    match name {
+        "-u" | "--url" => "url",
+        "-d" | "--delete" => "delete",
+        "-f" | "--find" => "find",
+        "-r" | "--rerun" => "rerun",
+        "--search" => "search",
+        "--audit" => "topic",
+        "--out-dir" => "dir",
+        "--transcript-file" => "file",
+        _ => "",
+    }
+}
+
+fn parse(args: Vec<str>) -> Request {
+    let req = Request {}
+    let i: u64 = 0
+    let positional = false
+    while i < args.len() {
+        let token = args[i].clone()
+        i += 1
+        let key = "url"
+        let value = token.clone()
+        if !positional && token.starts_with("-") {
+            if token == "--" {
+                positional = true
+                continue
+            }
+            if token == "--help=false" || token == "-h=false" || token == "--doctor=false" { continue }
+            if token == "--export-transcript=false" {
+                req.raw = req.topic != ""
+                continue
+            }
+            if token == "--help" || token == "-h" || token == "--help=true" || token == "-h=true" { return Request { action: "help" } }
+            if token == "--export-transcript" || token == "--export-transcript=true" {
+                req.raw = true
+                continue
+            }
+            if token == "--doctor" || token == "--doctor=true" {
+                key = "doctor"
+            } else {
+                let eq = token.find("=") ?? token.len()
+                let attached = !token.starts_with("--") && token.len() > 2 && token.byte(1) < 128 && eq != 2
+                if attached { eq = 2 }
+                key = option(token[0..eq])
+                if key == "" { return Request { error: "unknown option: $token" } }
+                if attached {
+                    value = token[2..token.len()].clone()
+                } else if eq < token.len() {
+                    value = token[eq+1..token.len()].clone()
+                } else {
+                    if i >= args.len() { return Request { error: "missing value for $token" } }
+                    value = args[i].clone()
+                    i += 1
+                }
+            }
+        }
+        if value.trim() == "" { return Request { error: "expected a nonempty value for $key" } }
+        match key {
+            "topic" => { req.topic = value; req.raw = true },
+            "dir" => { req.dir = value },
+            "file" => { req.file = value },
+            _ => {
+                if req.action != "pick" { return Request { error: "use a single action at a time" } }
+                req.action = key
+                req.value = value
+            },
+        }
+    }
+    if req.raw && req.action != "url" { req.error = "audit/export requires a URL" }
+    if !req.raw && (req.file != "" || req.dir != "") {
+        req.error = "--transcript-file and --out-dir require --audit or --export-transcript"
+    }
+    req
+}
+
+fn read_line(prompt: str) -> Option<str> needs { Native } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(prompt)?
+    let line = std.bytes.Bytes.new()
+    while true {
+        let c = Posix.getchar()
+        if c < 0 { return .None }
+        if c == 10 { break }
+        line.push_byte(c.to_u8())
+    }
+    .Some((line.to_str() ?? "").trim())
+}
+
+fn ask(prompt: str) -> str needs { Native } fails { std.sys.IoError } {
+    match read_line(prompt)? { .Some(line) => line, .None => "" }
+}
+
+test "actions cannot be combined or accidentally promoted to deletion" {
+    assert parse(["--delete","video","--doctor"]).error != ""
+    assert parse(["--delete="]).error != ""
+    assert parse(["--search","   "]).error != ""
+    assert parse(["--","--delete"]).action == "url"
+}
+
+test "raw export and audit require a URL" {
+    assert parse(["--audit","topic"]).error != ""
+    assert parse(["--out-dir","tmp","video"]).error != ""
+    let r = parse(["--audit=two words","video","--transcript-file","local file"])
+    assert r.error == "" && r.raw && r.topic == "two words" && r.file == "local file"
+    assert parse(["--export-transcript","-u","video"]).raw
+}
+
+
+test "attached short options preserve equals in URLs" {
+    let r = parse(["-uhttps://youtu.be/sample00000?t=1", "--export-transcript=false"])
+    assert r.action == "url" && r.value == "https://youtu.be/sample00000?t=1" && !r.raw
+    assert parse(["--doctor=true"]).action == "doctor"
+}
+
+
+fn remove_session(id: str) -> i32 needs { Native } {
+    if db_get(id).id == "" { say("No entry found for $id\n"); return 0 }
+    if !db_delete(id) { return failure("Could not delete $id") }
+    say("Deleted $id and its Q&A\n")
+    0
+}
+
+fn menu(move s: Session) -> i32 needs { Native } fails { std.sys.IoError } {
+    while true {
+        let .Some(input) = read_line("\n[n] New question  [a] Audit a topic  [p] Previous questions\n[o] Open summary  [r] Re-run  [e] Export  [d] Delete  [x] Exit\n> ")? else { return 0 }
+        let key = std.text.lower(input)
+        match key {
+            "x" => { return 0 },
+            "" => { continue },
+            "a" | "n" => {
+                let topic = key == "a"
+                let q = ask(if topic { "Topic to audit: " } else { "Question: " })?
+                if q == "" { continue }
+                file_write(temp("last-metrics"),"")
+                let result = if topic { run_audit(s,q,output_root(s.id)) } else { answer(s,q) }
+                if result == "" { warn("No answer was generated"); continue }
+                if !topic { say("Answer: $result\n") }
+                let question = if topic { "Topic audit: $q" } else { q.clone() }
+                if !db_add(s.id,question,result) { warn("Could not save answer") }
+            },
+            "p" => {
+                let rows = db_history(s.id)
+                if rows.len() == 0 { say("No previous questions.\n"); continue }
+                for i in 0..rows.len() { say("${i+1}. ${rows[rows.len()-1-i].question}\n") }
+                let value = ask("Question number: ")?
+                let n = std.num.parse_u64(value) ?? 0
+                if n > 0 && n <= rows.len() { say("${rows[rows.len()-n].answer}\n") }
+            },
+            "o" => { export_session(s,"open") },
+            "e" => { export_session(s,std.text.lower(ask("Summary (html), transcript (txt), Q&A (md/json): ")?)) },
+            "d" | "r" => {
+                let deleting = key == "d"
+                let prompt = if deleting { "Delete this session and all Q&A? [y/N] " } else { "Re-run and replace the transcript, summary and Q&A? [y/N] " }
+                let response = std.text.lower(ask(prompt)?)
+                if response != "yes" && response != "y" { continue }
+                if deleting { return remove_session(s.id) }
+                let fresh = process(s,true)
+                if fresh.id != "" { s = fresh; display(s) }
+            },
+            _ => { say("Choose a menu key.\n") },
+        }
+    }
+    0
+}
+
+fn doctor() -> i32 needs { Native } {
+    let tools = media_doctor()
+    let db = db_path()
+    let ok = sql_memory("CREATE VIRTUAL TABLE t USING fts5(body); SELECT 1;").trim() == "1"
+    if db_exists() { ok = ok && db_read("PRAGMA user_version;").trim() == "3" }
+    say("SQLite: $db (ready: $ok)\n")
+    let api_ready = api_doctor()
+    say("OpenAI access: $api_ready\nModels: ${summaryModel()} summary, ${qaModel()} Q&A\n")
+    if tools && ok && api_ready { return 0 }
+    failure("One or more checks failed")
+}
+
+fn run(args: Vec<str>) -> i32 needs { Native } fails { std.sys.IoError } {
+    if args.len() > 0 && args[0] == "eval" { return evaluate(args.slice(1,args.len())) }
+    let req = parse(args)
+    if req.error != "" { return failure(req.error) }
+    if req.action == "help" {
+        say("Usage: transcripts-blood [URL] [options]\nWith no arguments, paste a URL or search saved sessions.\n  -u, --url URL          Open YouTube, Vimeo, X or iSpot\n  -r, --rerun URL        Replace session and clear Q&A\n  -d, --delete URL       Delete session and Q&A\n  -f, --find QUERY       Search by meaning and keywords\n      --search QUERY     Search local passages offline\n      --doctor           Check tools, database and OpenAI access\n      --audit TOPIC      Audit a topic across the video\n      --export-transcript  Save raw text without summarizing\n      --transcript-file FILE  Supply source text for export or audit\n      --out-dir DIR      Export or audit destination\n  -h, --help             Show help\n  eval --help            Paid evaluation options\n")
+        return 0
+    }
+    if req.action == "doctor" { return doctor() }
+    if req.raw { return raw(req) }
+    if req.action == "search" && !db_exists() {
+        say("No saved transcript database. Save a video session first.\n")
+        return 0
+    }
+    let tty = Posix.tty(0) == 1 && Posix.tty(1) == 1
+    if !tty && req.action == "pick" { return failure("Provide a URL or action, or run in an interactive terminal") }
+    if req.action == "delete" || req.action == "url" || req.action == "rerun" {
+        if parse_url(req.value).id == "" { return failure("Provide a valid YouTube, Vimeo, X or iSpot URL") }
+    }
+    if !db_open() { return failure("Could not open or back up the session database") }
+    if req.action == "search" {
+        let hits = db_search(req.value)
+        if hits == "" || hits.starts_with("Could not") { return failure(hits) }
+        say("$hits\n")
+        return 0
+    }
+    if req.action == "delete" { return remove_session(parse_url(req.value).id) }
+    let choice = if req.action == "pick" { pick() } else { Selection { action: req.action.clone(), value: req.value.clone() } }
+    let s = match choice.action {
+        "" => { return 0 },
+        "new" => process(parse_url(ask("Video URL: ")?),false),
+        "saved" => db_get(choice.value),
+        "find" => find_session(choice.value),
+        _ => process(parse_url(choice.value),choice.action == "rerun"),
+    }
+    if s.id == "" { return failure("No session available") }
+    display(s)
+    if tty { return menu(move s)? }
+    0
+}
+
+pub fn main() {
+    provide { Posix, Sqlite, Index, std.sys.Host } {
+        let _ = Posix.umask(63)
+        if !prepare() { warn("Could not create private workspace"); Posix.exit(1); return }
+        let status = run(std.os.args()) ?? -1
+        cleanup()
+        if status != 0 { Posix.exit(1) }
+    }
+}

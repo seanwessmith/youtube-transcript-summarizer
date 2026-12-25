@@ -52,6 +52,10 @@ def benchmark(tmp, rounds, cold):
     print("Go edited CLI median ms", round(statistics.median(timings), 1), flush=True)
     run(build, ROOT, env)
 
+    compare(tmp, rounds, env, {"Bun": ["bun", "run", str(ROOT / "src/youtube.ts")], "Go": [str(binary)]})
+
+
+def compare(tmp, rounds, env, commands):
     seed = tmp / "seed.sqlite"
     source = """
     import {openDatabase,encodeTranscript} from %s;
@@ -68,7 +72,6 @@ def benchmark(tmp, rounds, cold):
     fixture = tmp / "seed.ts"
     fixture.write_text(source)
     run(["bun", str(fixture), str(seed)], tmp, env)
-    commands = {"Bun": ["bun", "run", str(ROOT / "src/youtube.ts")], "Go": [str(binary)]}
     paths = {}
     for key in commands:
         work = tmp / key
@@ -87,7 +90,9 @@ def benchmark(tmp, rounds, cold):
     for label, args, marker in cases:
         times = {k: [] for k in commands}
         for i in range(rounds):
-            for key in (list(commands) if i % 2 == 0 else list(reversed(commands))):
+            order = list(commands)
+            shift = i % len(order)
+            for key in order[shift:] + order[:shift]:
                 db = paths[key]
                 if label.startswith("first"):
                     shutil.copyfile(seed, db)
@@ -98,14 +103,28 @@ def benchmark(tmp, rounds, cold):
                     text = Path(stdout.split("Transcript saved: ")[-1].strip()).read_text()
                     assert len(text.split()) == 5001 and text.startswith("quartzneedle ")
                 times[key].append(ms)
-        bun, go = (statistics.median(times[k]) for k in commands)
-        print(f"{label:20s} Bun {bun:8.1f} Go {go:8.1f} ratio {bun/go:5.1f}x", flush=True)
+        if len(commands) > 2:
+            print(f"{label:20s}", " ".join(f"{k} {statistics.median(times[k]):8.2f}" for k in commands), flush=True)
+            continue
+        first, second = commands
+        a, b = (statistics.median(times[k]) for k in commands)
+        print(f"{label:20s} {first} {a:8.2f} {second} {b:8.2f} ratio {a/b:5.2f}x", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--cold", action="store_true", help="also build with an empty Go compiler cache")
+    parser.add_argument("--blood", action="store_true", help="compare existing Go and Blood binaries")
+    parser.add_argument("--baseline", type=Path, help="previous compiled Blood binary for --blood")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        benchmark(Path(directory), options.rounds, options.cold)
+        if options.blood:
+            env = dict(PATH=os.environ["PATH"], HOME=directory, OPENAI_API_KEY="", NO_COLOR="1",
+                       YTDLP_BIN=str(Path(directory) / "disabled"), HTTPS_PROXY="http://127.0.0.1:1")
+            commands = {"Go": [str(ROOT / "bin/transcripts")], "Blood": [str(ROOT / "bin/transcripts-blood")]}
+            if options.baseline:
+                commands["Previous"] = [str(options.baseline.resolve())]
+            compare(Path(directory), options.rounds, env, commands)
+        else:
+            benchmark(Path(directory), options.rounds, options.cold)

@@ -1,0 +1,124 @@
+namespace transcript
+
+extern service Posix {
+    fn exit(code: i32) = "exit"
+    fn getchar() -> i32 = "getchar"
+    fn tty(fd: i32) -> i32 = "isatty"
+    fn pid() -> i32 = "getpid"
+    fn umask(mask: u32) -> u32 = "umask"
+}
+
+bundle Native = { Posix, Sqlite, Index, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Stdio }
+
+struct Session {
+    id: str = ""
+    kind: str = "youtube"
+    url: str = ""
+    title: str = ""
+    author: str = ""
+    text: str = ""
+    summary: str = ""
+}
+struct QA { question: str = "", answer: str = "", created: str = "" }
+
+fn say(s: str) needs { Native } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => { warn("Could not write to stdout") } }
+}
+fn warn(s: str) needs { Native } { std.sys.Stdio.eprintln(s) }
+fn file_read(path: str) -> str needs { Native } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+fn file_write(path: str, text: str) needs { Native } {
+    try { std.sys.write_text(path,text)? } catch {
+        std.sys.IoError { .. } => {
+            warn("Cannot write $path")
+            // Never run a stale SQL script or request body after a failed write.
+            cleanup()
+            Posix.exit(1)
+        },
+    }
+}
+fn env(name: str) -> str needs { Native } {
+    try { std.os.env(name)? } catch {
+        std.NotFound { .. } => {
+            let root = std.os.env("TRANSCRIPTS_ROOT") ?? "."
+            for line in file_read("$root/.env").lines() {
+                let prefix = "$name="
+                if line.starts_with(prefix) {
+                    let value = line[prefix.len()..line.len()].trim()
+                    if value.len() >= 2 && ((value.byte(0) == 34 || value.byte(0) == 39) && value.byte(value.len()-1) == value.byte(0)) {
+                        return value[1..value.len()-1].clone()
+                    }
+                    return value
+                }
+            }
+            ""
+        },
+    }
+}
+fn quote(s: str) -> str { let clean = s.replace("'", "'\\''"); "'$clean'" }
+fn shell(command: str) -> str needs { Native } {
+    let cmd = std.sys.argv_command(["/bin/sh","-c",command.clone()])
+    cmd.stdout = .Capture
+    let result: Option<str> = try { .Some(std.sys.Process.run(cmd)?.stdout) }
+    catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None }
+    match result { .Some(text) => text, .None => "" }
+}
+fn success(command: str) -> bool needs { Native } {
+    try { let _ = std.sys.Process.run(std.sys.argv_command(["/bin/sh","-c",command.clone()]))?; true }
+    catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => false }
+}
+fn temp(name: str) -> str needs { Native } { "/tmp/transcript-blood-${Posix.pid()}/$name" }
+fn project_root() -> str needs { Native } {
+    let root = env("TRANSCRIPTS_ROOT")
+    if root == "" { "." } else { root }
+}
+fn db_path() -> str needs { Native } {
+    let path = env("TRANSCRIPTS_DB")
+    if path == "" { "${project_root()}/transcripts.sqlite" } else { path }
+}
+fn json_escape(s: str) -> str { std.json.encode(s) }
+
+// Only the object fields and zero-based array indexes used by the CLI.
+fn json_path(json: str, path: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let cursor = std.json.Cursor.new(bytes)
+    let parts = path.replace("[",".[").split(".")
+    read_json(cursor,parts,1)?
+}
+fn read_json(cursor: std.json.Cursor,parts: Vec<str>,i: u64) -> str fails { std.json.Bad } {
+    if i < parts.len() {
+        let key = parts[i].clone()
+        if key.starts_with("[") && key.ends_with("]") {
+            let index = std.num.parse_u64(key[1..key.len()-1]) ?? 0
+            return read_json(cursor.index(index)?,parts,i+1)?
+        } else { return read_json(cursor.field(key)?,parts,i+1)? }
+    }
+    let value = std.text.from_utf8_slice(cursor.raw()?) ?? ""
+    if value.starts_with("\"") { return cursor.as_str()? }
+    if value == "null" { return "" }
+    value
+}
+
+fn json_get(json: str, path: str) -> str { json_path(json,path) ?? "" }
+
+test "JSON path preserves array values and escapes" {
+    assert json_get("{\"data\":[{\"name\":\"a\\nb\"}]}","$$.data[0].name") == "a\nb"
+    assert json_get("{\"values\":[1,2]}","$$.values") == "[1,2]"
+    assert json_get("{}","$$.missing") == ""
+}
+
+fn prepare() -> bool needs { Native } {
+    try { std.sys.Fs.create_dir_mode(temp(""),448)?; true }
+    catch { std.sys.IoError { .. } => false }
+}
+fn cleanup() needs { Native } {
+    sql_close()
+    try { std.sys.Fs.remove_tree(temp(""))? }
+    catch { std.sys.IoError { .. } => { warn("Could not remove private workspace") } }
+}
+fn ensure_dir(path: str) -> bool needs { Native } {
+    if path == "" || path == "." { return true }
+    try { std.sys.Fs.make_dir_all(path)?; true }
+    catch { std.sys.IoError { .. } => false }
+}

@@ -1,0 +1,46 @@
+namespace transcript
+
+extern service Sqlite {
+    fn open(path: [u8], readonly: i32) -> i32 = "yt_sql_open"
+    fn close() = "yt_sql_close"
+    fn exec(sql: [u8]) -> i32 = "yt_sql_exec"
+    fn bind(sql: [u8], blob: [u8]) -> i32 = "yt_sql_bind"
+    fn memory(sql: [u8]) -> i32 = "yt_sql_memory"
+    fn blob(id: [u8]) -> i32 = "yt_sql_blob"
+    fn result_len() -> u64 = "yt_sql_result_len"
+    fn result_copy(mut out: [u8]) -> i32 = "yt_sql_result_copy"
+}
+
+fn sql_result() -> Vec<u8> needs { Sqlite } {
+    let size = Sqlite.result_len()
+    let bytes = Vec.with_capacity<u8>(size)
+    for i in 0..size { bytes.push(0) }
+    if Sqlite.result_copy(mut bytes) == 0 { return Vec.new<u8>() }
+    bytes
+}
+
+fn sql_native(sql: str, readonly: bool) -> Option<str> needs { Native } {
+    let mode: i32 = if readonly { 1 } else { 0 }
+    if Sqlite.open(std.bytes.of_str(db_path()),mode) == 0 { return .None }
+    if Sqlite.exec(std.bytes.of_str(sql)) == 0 { return .None }
+    let bytes = sql_result()
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+fn sql_close() needs { Native } { Sqlite.close() }
+
+fn sql_blob(id: str) -> Option<Vec<u8>> needs { Native } {
+    if Sqlite.open(std.bytes.of_str(db_path()),1) == 0 || Sqlite.blob(std.bytes.of_str(id)) == 0 { return .None }
+    .Some(sql_result())
+}
+
+fn sql_with_blob(sql: str, data: Vec<u8>) -> bool needs { Native } {
+    if Sqlite.open(std.bytes.of_str(db_path()),0) == 0 { return false }
+    Sqlite.bind(std.bytes.of_str(sql),data) != 0
+}
+
+fn sql_memory(sql: str) -> str needs { Native } {
+    if Sqlite.memory(std.bytes.of_str(sql)) == 0 { return "" }
+    let bytes = sql_result()
+    std.text.from_utf8_slice(bytes) ?? ""
+}

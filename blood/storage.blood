@@ -1,0 +1,357 @@
+namespace transcript
+
+fn db_lit(value: str) -> str {
+    let escaped = value.replace("'", "''")
+    "'${escaped}'"
+}
+
+fn db_exec(sql: str) -> bool needs { Native } {
+    match sql_native(sql,false) { .Some(_) => true, .None => false }
+}
+fn db_read(sql: str) -> str needs { Native } {
+    match sql_native(sql,true) { .Some(text) => text, .None => "" }
+}
+fn db_exists() -> bool needs { Native } {
+    std.sys.Fs.exists(db_path()) ?? false
+}
+
+fn db_backup(stamp: str, uuid: str) -> bool needs { Native } {
+    let path = db_path()
+    let dir = std.path.parent(path) ?? "."
+    if dir == "" { dir = "." }
+    let name = std.path.file_name(path) ?? "transcripts.sqlite"
+    let ext = ".sqlite"
+    let base = name.clone()
+    let parts = name.split(".")
+    if parts.len() > 1 {
+        ext = ".${parts[parts.len()-1]}"
+        base = name[0..name.len()-ext.len()].clone()
+    }
+    if uuid == "" || stamp == "" { return false }
+    let backupdir = "$dir/db_backups"
+    if !ensure_dir(backupdir) { return false }
+    let dest = "$backupdir/$base.$stamp.$uuid$ext"
+    let partial = "$dest.partial"
+    if !db_exec("VACUUM INTO ${db_lit(partial)};") {
+        let _ = success("/bin/rm -f ${quote(partial)}")
+        return false
+    }
+    publish_snapshot(partial,dest,backupdir,base,ext) ?? false
+}
+
+fn db_open() -> bool needs { Native } {
+    let path = db_path()
+    let dir = std.path.parent(path) ?? "."
+    if dir == "" { dir = "." }
+    if !ensure_dir(dir) { return false }
+    let version = "0"
+    if db_exists() {
+        let .Some(header) = sql_native("PRAGMA user_version; SELECT replace(strftime('%Y-%m-%dT%H-%M-%fZ','now'),'.','-'),lower(hex(randomblob(16)));",false) else { return false }
+        let meta = header.trim().replace("|","\n").lines()
+        if meta.len() != 3 || meta[2].len() != 32 { return false }
+        version = meta[0].clone()
+        if version != "0" && version != "1" && version != "2" && version != "3" { return false }
+        let h = meta[2].clone()
+        let uuid = "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+        if !db_backup(meta[1],uuid) { return false }
+    }
+    if version == "0" {
+        if !db_exec("BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS content(content_id TEXT PRIMARY KEY, content_type TEXT NOT NULL, title TEXT, author TEXT, audio_url TEXT, transcript BLOB, summary TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS qa(id INTEGER PRIMARY KEY AUTOINCREMENT,content_id TEXT NOT NULL,question TEXT NOT NULL,answer TEXT NOT NULL,created_at DATETIME DEFAULT CURRENT_TIMESTAMP,FOREIGN KEY(content_id) REFERENCES content(content_id));
+CREATE TABLE IF NOT EXISTS content_embeddings(content_id TEXT NOT NULL,embedding_kind TEXT NOT NULL,model TEXT NOT NULL,source_text TEXT NOT NULL,embedding TEXT NOT NULL,updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(content_id,embedding_kind,model),FOREIGN KEY(content_id) REFERENCES content(content_id));
+CREATE TABLE IF NOT EXISTS transcript_chunk_embeddings(content_id TEXT NOT NULL,model TEXT NOT NULL,chunk_index INTEGER NOT NULL,start_word INTEGER NOT NULL,end_word INTEGER NOT NULL,text TEXT NOT NULL,embedding TEXT NOT NULL,updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(content_id,model,chunk_index),FOREIGN KEY(content_id) REFERENCES content(content_id));
+CREATE INDEX IF NOT EXISTS idx_content_type_created_at ON content(content_type,created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_qa_content_created_at ON qa(content_id,created_at DESC);
+PRAGMA user_version=1; COMMIT;") { return false }
+        version = "1"
+    }
+    if version == "1" {
+        if !db_exec("BEGIN IMMEDIATE;
+ALTER TABLE content ADD COLUMN summary_model TEXT;
+ALTER TABLE content ADD COLUMN summary_input_tokens INTEGER;
+ALTER TABLE content ADD COLUMN summary_cached_input_tokens INTEGER;
+ALTER TABLE content ADD COLUMN summary_output_tokens INTEGER;
+ALTER TABLE content ADD COLUMN summary_duration_ms INTEGER;
+ALTER TABLE content ADD COLUMN summary_cost_microusd INTEGER;
+ALTER TABLE qa ADD COLUMN model TEXT;
+ALTER TABLE qa ADD COLUMN input_tokens INTEGER;
+ALTER TABLE qa ADD COLUMN cached_input_tokens INTEGER;
+ALTER TABLE qa ADD COLUMN output_tokens INTEGER;
+ALTER TABLE qa ADD COLUMN duration_ms INTEGER;
+ALTER TABLE qa ADD COLUMN cost_microusd INTEGER;
+PRAGMA user_version=2; COMMIT;") { return false }
+        version = "2"
+    }
+    if version == "2" {
+        if !db_exec("BEGIN IMMEDIATE;
+CREATE VIRTUAL TABLE IF NOT EXISTS transcript_search USING fts5(content_id UNINDEXED,chunk_index UNINDEXED,start_word UNINDEXED,end_word UNINDEXED,title,author,text,tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS transcript_search_indexed(content_id TEXT PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS transcript_search_delete AFTER DELETE ON content BEGIN
+DELETE FROM transcript_search WHERE content_id=old.content_id;
+DELETE FROM transcript_search_indexed WHERE content_id=old.content_id; END;
+CREATE TRIGGER IF NOT EXISTS transcript_search_update AFTER UPDATE OF transcript,title,author,content_id ON content BEGIN
+DELETE FROM transcript_search WHERE content_id=old.content_id;
+DELETE FROM transcript_search_indexed WHERE content_id=old.content_id; END;
+PRAGMA user_version=3; COMMIT;") { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+struct DbRow {
+    id: str = ""
+    kind: str = ""
+    url: str = ""
+    title: str = ""
+    author: str = ""
+    summary: str = ""
+}
+
+@derive(std.Json)
+struct DbQA {
+    question: str = ""
+    answer: str = ""
+    created: str = ""
+}
+
+fn db_row_session(row: DbRow) -> Session {
+    Session { id: row.id.clone(), kind: row.kind.clone(), url: row.url.clone(), title: row.title.clone(), author: row.author.clone(), summary: row.summary.clone() }
+}
+
+fn db_get(id: str) -> Session needs { Native } {
+    // Read metadata and the compressed blob from the same snapshot.
+    if sql_native("BEGIN;",true) is .None { return Session {} }
+    let json = db_read("SELECT json_object('id',content_id,'kind',content_type,'url',coalesce(audio_url,''),'title',coalesce(title,''),'author',coalesce(author,''),'summary',coalesce(summary,'')) FROM content WHERE content_id=${db_lit(id)};").trim()
+    let blob = sql_blob(id)
+    if sql_native("COMMIT;",true) is .None || json == "" { return Session {} }
+    let .Some(raw) = blob else { return Session {} }
+    let row = std.json.decode<DbRow>(json) ?? DbRow {}
+    let session = db_row_session(row)
+    session.text = unpack_bytes(raw)
+    if session.url == "" { session.url = db_link(session.kind,id) }
+    session
+}
+
+fn db_list() -> Vec<Session> needs { Native } {
+    let rows = db_read("SELECT json_object('id',content_id,'kind',content_type,'url',coalesce(audio_url,''),'title',coalesce(title,''),'author',coalesce(author,''),'summary',coalesce(summary,'')) FROM content WHERE content_type IN ('youtube','vimeo','x','ispot') ORDER BY created_at DESC,content_id;")
+    let result = Vec.new<Session>()
+    for line in rows.lines() {
+        if line.trim() != "" {
+            let row = std.json.decode<DbRow>(line) ?? DbRow {}
+            result.push(db_row_session(row))
+        }
+    }
+    result
+}
+
+fn db_number(s: str) -> str {
+    if s == "" { return "NULL" }
+    for c in s.chars() { if c < 48 || c > 57 { return "NULL" } }
+    s.clone()
+}
+
+// Consume metrics only when a model response recorded them. The caller clears
+// last-metrics before each request and successful writes consume it as well.
+fn db_metrics(prefix: str) -> str needs { Native } {
+    let json = file_read(temp("last-metrics"))
+    let model = json_get(json, "$$.model")
+    if model == "" { return "" }
+    let input = db_number(json_get(json, "$$.inputTokens"))
+    let cached = db_number(json_get(json, "$$.cachedInputTokens"))
+    let output = db_number(json_get(json, "$$.outputTokens"))
+    let duration = db_number(json_get(json, "$$.durationMs"))
+    let cost = db_number(json_get(json, "$$.estimatedCostMicrousd"))
+    "${prefix}model=${db_lit(model)},${prefix}input_tokens=$input,${prefix}cached_input_tokens=$cached,${prefix}output_tokens=$output,${prefix}duration_ms=$duration,${prefix}cost_microusd=$cost"
+}
+
+fn db_clear_metrics() needs { Native } {
+    let _ = success("/bin/rm -f ${quote(temp("last-metrics"))}")
+}
+
+fn db_save(s: Session, force: bool) -> bool needs { Native } {
+    if s.id == "" || s.kind == "" { return false }
+    let gz = pack_transcript(s.text)
+    if gz.is_empty() || s.text.trim() == "" { return false }
+    let id = db_lit(s.id)
+    let sql = "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;"
+    sql.push("CREATE TEMP TABLE guard(n INTEGER CHECK(n=0)); INSERT INTO guard SELECT count(*) FROM content WHERE content_id=$id")
+    if force { sql.push(" AND content_type<>${db_lit(s.kind)}") }
+    sql.push(";")
+    if force {
+        sql.push("DELETE FROM qa WHERE content_id=$id; DELETE FROM content_embeddings WHERE content_id=$id; DELETE FROM transcript_chunk_embeddings WHERE content_id=$id;")
+        sql.push("UPDATE content SET title=${db_lit(s.title)},author=${db_lit(s.author)},audio_url=${db_lit(s.url)},transcript=:transcript,summary=${db_lit(s.summary)},summary_model=NULL,summary_input_tokens=NULL,summary_cached_input_tokens=NULL,summary_output_tokens=NULL,summary_duration_ms=NULL,summary_cost_microusd=NULL,created_at=CURRENT_TIMESTAMP WHERE content_id=$id;")
+        sql.push("INSERT INTO content(content_id,content_type,title,author,audio_url,transcript,summary) SELECT $id,${db_lit(s.kind)},${db_lit(s.title)},${db_lit(s.author)},${db_lit(s.url)},:transcript,${db_lit(s.summary)} WHERE NOT EXISTS(SELECT 1 FROM content WHERE content_id=$id);")
+    } else {
+        sql.push("INSERT INTO content(content_id,content_type,title,author,audio_url,transcript,summary) VALUES($id,${db_lit(s.kind)},${db_lit(s.title)},${db_lit(s.author)},${db_lit(s.url)},:transcript,${db_lit(s.summary)});")
+    }
+    let metrics = db_metrics("summary_")
+    if metrics != "" { sql.push("UPDATE content SET $metrics WHERE content_id=$id;") }
+    sql.push("DROP TABLE temp.guard; COMMIT;")
+    let saved = sql_with_blob(sql,gz)
+    if saved { db_clear_metrics() }
+    saved
+}
+
+fn db_delete(id: str) -> bool needs { Native } {
+    let key = db_lit(id)
+    db_exec("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE; DELETE FROM qa WHERE content_id=$key; DELETE FROM content_embeddings WHERE content_id=$key; DELETE FROM transcript_chunk_embeddings WHERE content_id=$key; DELETE FROM content WHERE content_id=$key; COMMIT;")
+}
+
+fn db_history(id: str) -> Vec<QA> needs { Native } {
+    let rows = db_read("SELECT json_object('question',question,'answer',answer,'created',coalesce(created_at,'')) FROM qa WHERE content_id=${db_lit(id)} ORDER BY created_at,id;")
+    let result = Vec.new<QA>()
+    for line in rows.lines() {
+        if line.trim() != "" {
+            let row = std.json.decode<DbQA>(line) ?? DbQA {}
+            result.push(QA { question: row.question, answer: row.answer, created: row.created })
+        }
+    }
+    result
+}
+
+fn db_add(id: str, q: str, a: str) -> bool needs { Native } {
+    let sql = "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE; INSERT INTO qa(content_id,question,answer) VALUES(${db_lit(id)},${db_lit(q)},${db_lit(a)});"
+    let metrics = db_metrics("")
+    if metrics != "" { sql.push("UPDATE qa SET $metrics WHERE id=last_insert_rowid();") }
+    sql.push("COMMIT;")
+    let saved = db_exec(sql)
+    if saved { db_clear_metrics() }
+    saved
+}
+
+@derive(std.Json)
+struct DbHit {
+    id: str = ""
+    kind: str = ""
+    title: str = ""
+    author: str = ""
+    start: u64 = 0
+    end: u64 = 0
+    excerpt: str = ""
+}
+
+fn db_link(kind: str, id: str) -> str {
+    let source = id.clone()
+    let prefix = "$kind:"
+    if kind != "youtube" && source.starts_with(prefix) { source = source[prefix.len()..source.len()].clone() }
+    match kind {
+        "youtube" => "https://www.youtube.com/watch?v=$source",
+        "vimeo" => "https://vimeo.com/$source",
+        "ispot" => "https://www.ispot.tv/ad/$source",
+        "x" => {
+            if source.starts_with("broadcast:") {
+                let broadcast = source[10..source.len()].clone()
+                "https://x.com/i/broadcasts/$broadcast"
+            } else { "https://x.com/i/status/$source" }
+        },
+        _ => "",
+    }
+}
+
+fn db_hit_query(query: str) -> str {
+    "SELECT json_object('id',s.content_id,'kind',c.content_type,'title',coalesce(s.title,''),'author',coalesce(s.author,''),'start',s.start_word+1,'end',s.end_word,'excerpt',snippet(transcript_search,6,'[',']',' … ',48)) FROM transcript_search s JOIN content c ON c.content_id=s.content_id WHERE transcript_search MATCH ${db_lit(query)} ORDER BY bm25(transcript_search,0,0,0,0,2,1,1),s.content_id,s.chunk_index LIMIT 10;"
+}
+
+fn db_search(query: str) -> str needs { Native } {
+    if query.trim() == "" { return "Enter a keyword or FTS5 expression to search.\n" }
+    if !db_index() { return "Could not index transcripts.\n" }
+    let sql = db_hit_query(query)
+    let rows = match sql_native(sql,true) {
+        .Some(text) => text,
+        .None => { return "Could not search transcripts. Use keywords, a quoted phrase, or an FTS5 expression." },
+    }
+    let out = "Local transcript search: $query\n"
+    let count: u64 = 0
+    for line in rows.lines() {
+        if line.trim() == "" { continue }
+        let hit = std.json.decode<DbHit>(line) ?? DbHit {}
+        let title = if hit.title == "" { hit.id.clone() } else { hit.title.clone() }
+        if hit.author != "" { title.push(" — ${hit.author}") }
+        out.push("\n$title\n${db_link(hit.kind,hit.id)}\nWords ${hit.start}-${hit.end}: ${hit.excerpt}\n")
+        count += 1
+    }
+    if count == 0 { out.push("No matching passages. Try related words or a broader query.\n") }
+    else { out.push("$count matching passages (up to 10 shown). Word ranges refer to source chunks, not timestamps.\n") }
+    out
+}
+
+// Free-form queries use literal terms. Only --search accepts FTS operators.
+fn local_terms(query: str) -> str {
+    let stop = "a an the and or but if then of in on at to for from by with about into as is are was were be been being do does did have has had can could would should will may might i me my we our you your he she it its they their them this that these those what which who when where why how tell say said says explain please find search video videos transcript transcripts session sessions saved".split(" ")
+    let terms: Vec<str> = []
+    let cleaned = std.text.lower(query)
+    for separator in ["?",".",",","!",":",";","(",")","\\","/","-","\"","'","\t","\n"] {
+        cleaned = cleaned.replace(separator," ")
+    }
+    for word in cleaned.split(" ") {
+        if word != "" && !terms.contains(word) && !stop.contains(word) { terms.push(word.clone()) }
+        if terms.len() == 24 { break }
+    }
+    if terms.len() == 0 { return "" }
+    let joined = std.text.join(terms,"\" AND \"")
+    "\"$joined\""
+}
+
+fn db_matches(query: str) -> Vec<str> needs { Native } {
+    let result = Vec.new<str>()
+    let fts = local_terms(query)
+    if fts == "" || !db_index() { return result }
+    let rows = db_read("SELECT json_object('id',content_id) FROM transcript_search WHERE transcript_search MATCH ${db_lit(fts)} ORDER BY bm25(transcript_search,0,0,0,0,2,1,1),content_id,chunk_index LIMIT 100;")
+    for line in rows.lines() {
+        let row = std.json.decode<DbRow>(line) ?? DbRow {}
+        if row.id != "" && !result.contains(row.id) { result.push(row.id.clone()) }
+    }
+    result
+}
+
+test "SQL literals escape quotes and preserve Unicode" {
+    assert db_lit("O'Brien 世界") == "'O''Brien 世界'"
+}
+
+
+test "search links preserve provider IDs" {
+    assert db_link("x","x:broadcast:abc") == "https://x.com/i/broadcasts/abc"
+    assert db_link("vimeo","vimeo:123") == "https://vimeo.com/123"
+}
+
+// Require the complete timestamp and UUID before considering a file for retention.
+fn snapshot_name(name: str, base: str, ext: str) -> bool {
+    if !name.starts_with("$base.") || !name.ends_with(ext) { return false }
+    let pattern = "dddd-dd-ddTdd-dd-dd-dddZ.hhhhhhhh-hhhh-hhhh-hhhh-hhhhhhhhhhhh"
+    if name.len() != base.len()+1+pattern.len()+ext.len() { return false }
+    for i in 0..pattern.len() {
+        let actual = name.byte(base.len()+1+i)
+        let digit = actual >= 48 && actual <= 57
+        match pattern.byte(i) {
+            100 => { if !digit { return false } },
+            104 => { if !digit && !(actual >= 97 && actual <= 102) { return false } },
+            _ => { if actual != pattern.byte(i) { return false } },
+        }
+    }
+    true
+}
+
+fn publish_snapshot(partial: str, dest: str, dir: str, base: str, ext: str) -> bool needs { Native } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(partial,.ReadWriteNoFollow)?
+    let synced = try { std.sys.Fs.sync(fd,.Stable)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close(move fd)?
+    if !synced { return false }
+    std.sys.Fs.rename(partial,dest)?
+    let backups: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind == .File && snapshot_name(entry.name,base,ext) { backups.push(entry.name.clone()) }
+    }
+    backups.sort()
+    if backups.len() > 10 {
+        for i in 0..backups.len()-10 { std.sys.Fs.remove("$dir/${backups[i]}")? }
+    }
+    true
+}
+
+test "manual backups are never selected for pruning" {
+    let name = "library.2026-12-24T18-52-03-090Z.00000000-0000-4000-8000-000000000000.sqlite"
+    assert snapshot_name(name,"library",".sqlite")
+    assert !snapshot_name("library.manual.sqlite","library",".sqlite")
+    assert !snapshot_name(name,"other",".sqlite")
+}

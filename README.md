@@ -6,11 +6,78 @@ This project stores YouTube, Vimeo, X, and supported iSpot ad-page transcripts i
 
 The default CLI is written in Go. It opens existing Bun databases in place.
 The previous TypeScript implementation remains available for comparison and
-rollback. Both versions use SQLite schema version 3. No import step is required.
+rollback. All three clients use SQLite schema version 3. No import step is required.
 
 Run `./transcripts` from this directory to build and launch. The launcher
 rebuilds when source files change. Run `bin/transcripts` directly to skip
 the source check. The Go binary does not need Bun or Node.js.
+
+## Blood CLI
+
+Run `./transcripts-blood` for the independent Blood implementation. The original
+`./transcripts` remains the Go reference. Both can read and modify the same
+sessions, including deletions and replacements. Set `TRANSCRIPTS_DB` to an
+absolute path to try a separate library. The Blood launcher otherwise uses
+`transcripts.sqlite` in the project root. A directly invoked binary defaults
+to its working directory unless you set `TRANSCRIPTS_ROOT`.
+
+The Blood build needs [Blood](https://blood-lang.org/) (tested with 0.0.22
+on Apple Silicon macOS). It needs neither Go nor Bun. The launcher looks for
+`blood` on PATH or in `~/.blood/bin` and rebuilds when its sources change.
+Set `BLOOD_BIN` to an absolute compiler path to override it. Use
+`BLOOD_REBUILD=1 ./transcripts-blood --help` after changing compilers.
+
+Blood implements the picker, media workflow, gzip encoding, database queries
+and migration logic, retrieval, model requests, audits, evaluation and exports.
+The build uses the macOS C toolchain and links system SQLite with FTS5.
+The C adapters in `blood/sqlite.c` and `blood/index.c` manage a persistent
+connection, bind binary transcripts and insert overlapping passages with
+prepared statements. Read-only exports open the database read-only.
+The CLI uses macOS command-line tools including
+`curl`, `shasum`, `shlock` and `open`, plus the media tools listed below.
+Use exported environment variables or simple `NAME=value` lines in the
+project's `.env`. Run the launcher from the project root for relative paths.
+
+```bash
+./transcripts-blood --doctor
+./transcripts-blood --search "moss"
+(cd blood && blood check && blood test && blood lint)
+```
+
+Go and Bun are needed only for the corresponding comparison and fixture
+tests. Build both CLIs first with their `--help` commands.
+
+```bash
+TRANSCRIPT_TEST_BINARY=transcripts-blood python3 scripts/terminal_test.py
+python3 -B scripts/blood_test.py
+python3 scripts/benchmark.py --blood --rounds 20
+```
+
+The benchmark alternates fresh processes on separate temporary copies of a
+100-session synthetic database. It checks result markers and export length.
+It does not exercise live downloads, Whisper inference or paid APIs.
+
+On an Apple M4 running macOS 27.4, the following medians include startup
+and normal database backups. Go 1.27.1 and both Blood 0.0.22 builds ran 21
+times each, rotating the execution order. To include the previous executable,
+add `--baseline /path/to/previous-blood --rounds 21` to the benchmark above.
+The new binary was 1,284,670 bytes and Go was 13,732,226 bytes.
+
+| Operation (ms) | Go | Previous Blood (SQLite CLI) | Blood (linked SQLite) |
+| --- | ---: | ---: | ---: |
+| Help | 6.50 | 2.43 | 2.46 |
+| First index and search | 72.80 | 260.58 | 48.40 |
+| Indexed search | 32.48 | 68.35 | 27.03 |
+| Saved session | 31.09 | 57.32 | 25.93 |
+| Offline find | 32.85 | 90.10 | 26.86 |
+| Raw export | 7.07 | 26.86 | 4.08 |
+
+Blood uses separate Whisper resume files. Finish interrupted transcriptions
+with the same client that started them. Summary chunks and missing embeddings
+are requested sequentially, so `SUMMARY_CHUNK_CONCURRENCY` applies to Go only.
+Blood measures the direct-context cutoff in UTF-8 bytes, so non-ASCII input
+can switch to chunks earlier. Ranking, audit layout and HTML formatting can
+differ between implementations. The Blood version targets macOS.
 
 ## Requirements
 
