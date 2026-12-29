@@ -8,7 +8,7 @@ extern service Posix {
     fn umask(mask: u32) -> u32 = "umask"
 }
 
-bundle Native = { Posix, Sqlite, Index, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Stdio }
+bundle Native = { Posix, Sqlite, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Stdio }
 
 struct Session {
     id: str = ""

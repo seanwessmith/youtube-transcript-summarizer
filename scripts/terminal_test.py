@@ -1,15 +1,17 @@
-"""Exercise the selected CLI offline with synthetic Bun data and temp files."""
+"""Exercise the Blood CLI offline with synthetic SQLite data and temp files."""
+import gzip
 import json
 import os
 from pathlib import Path
 import pty
 import select
+import sqlite3
 import subprocess
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "bin" / os.environ.get("TRANSCRIPT_TEST_BINARY", "transcripts")
+BINARY = ROOT / "bin" / "transcripts"
 SYNTHETIC_URL = "https://www.youtube.com/watch?v=sample00000"
 
 
@@ -60,15 +62,15 @@ def test_offline_commands(directory, env):
 def test_terminal(directory):
     db = directory / "sessions.sqlite"
     env = test_environment(directory)
-    seed = """
-    import {openDatabase,encodeTranscript} from %s;
-    const {db} = openDatabase(process.argv[1]);
-    db.run("INSERT INTO content(content_id,content_type,title,transcript,summary) VALUES(?,?,?,?,?)",
-      ["sample00000","youtube","Synthetic forest",encodeTranscript("Forest and moss"),"## Main Points\\n- Saved summary"]);
-    db.run("INSERT INTO qa(content_id,question,answer) VALUES(?,?,?)",["sample00000","What grows?","Moss grows."]);
-    db.close();
-    """ % json.dumps(str(ROOT / "src/database.ts"))
-    subprocess.run(["bun", "-e", seed, str(db)], env=env, cwd=directory, check=True)
+    db.touch(exist_ok=False)
+    run_cli(directory, env, "--search", "moss")
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "INSERT INTO content(content_id,content_type,title,transcript,summary) VALUES(?,?,?,?,?)",
+            ("sample00000", "youtube", "Synthetic forest", gzip.compress(b"Forest and moss"),
+             "## Main Points\n- Saved summary"))
+        connection.execute("INSERT INTO qa(content_id,question,answer) VALUES(?,?,?)",
+                           ("sample00000", "What grows?", "Moss grows."))
     test_offline_commands(directory, env)
     result = run_cli(directory, env, "--search", "moss")
     assert b"[moss]" in result.stdout, result.stdout

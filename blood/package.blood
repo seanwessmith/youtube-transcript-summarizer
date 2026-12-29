@@ -2,7 +2,7 @@ Package {
     name: "transcript"
     entry: "transcript.main"
     ffi: Ffi {
-        common: Link { c_sources: ["sqlite.c", "index.c"], libs: ["sqlite3"] }
-        symbols: ["yt_*", "exit", "getchar", "isatty", "getpid", "umask"]
+        common: Link { libs: ["sqlite3"] }
+        symbols: ["sqlite3_*", "memcpy", "exit", "getchar", "isatty", "getpid", "umask"]
     }
 }

@@ -191,7 +191,7 @@ fn run(args: Vec<str>) -> i32 needs { Native } fails { std.sys.IoError } {
     let req = parse(args)
     if req.error != "" { return failure(req.error) }
     if req.action == "help" {
-        say("Usage: transcripts-blood [URL] [options]\nWith no arguments, paste a URL or search saved sessions.\n  -u, --url URL          Open YouTube, Vimeo, X or iSpot\n  -r, --rerun URL        Replace session and clear Q&A\n  -d, --delete URL       Delete session and Q&A\n  -f, --find QUERY       Search by meaning and keywords\n      --search QUERY     Search local passages offline\n      --doctor           Check tools, database and OpenAI access\n      --audit TOPIC      Audit a topic across the video\n      --export-transcript  Save raw text without summarizing\n      --transcript-file FILE  Supply source text for export or audit\n      --out-dir DIR      Export or audit destination\n  -h, --help             Show help\n  eval --help            Paid evaluation options\n")
+        say("Usage: transcripts [URL] [options]\nWith no arguments, paste a URL or search saved sessions.\n  -u, --url URL          Open YouTube, Vimeo, X or iSpot\n  -r, --rerun URL        Replace session and clear Q&A\n  -d, --delete URL       Delete session and Q&A\n  -f, --find QUERY       Search by meaning and keywords\n      --search QUERY     Search local passages offline\n      --doctor           Check tools, database and OpenAI access\n      --audit TOPIC      Audit a topic across the video\n      --export-transcript  Save raw text without summarizing\n      --transcript-file FILE  Supply source text for export or audit\n      --out-dir DIR      Export or audit destination\n  -h, --help             Show help\n  eval --help            Paid evaluation options\n")
         return 0
     }
     if req.action == "doctor" { return doctor() }
@@ -228,7 +228,7 @@ fn run(args: Vec<str>) -> i32 needs { Native } fails { std.sys.IoError } {
 }
 
 pub fn main() {
-    provide { Posix, Sqlite, Index, std.sys.Host } {
+    provide { Posix, SqliteC, Sqlite.Live, std.sys.Host } {
         let _ = Posix.umask(63)
         if !prepare() { warn("Could not create private workspace"); Posix.exit(1); return }
         let status = run(std.os.args()) ?? -1

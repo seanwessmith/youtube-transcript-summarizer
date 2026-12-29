@@ -1,4 +1,4 @@
-"""Offline end-to-end Blood acquisition, model fallback and SQLite interoperability."""
+"""Offline end-to-end Blood acquisition, model fallback and SQLite storage."""
 import gzip
 from pathlib import Path
 import sqlite3
@@ -15,7 +15,7 @@ def exercise_search(work):
     database = Path(env["TRANSCRIPTS_DB"])
 
     def run(*args, check=True):
-        return subprocess.run([ROOT / "bin/transcripts-blood", *args], cwd=work,
+        return subprocess.run([ROOT / "bin/transcripts", *args], cwd=work,
                               env=env, capture_output=True, text=True, encoding="utf-8",
                               timeout=30, check=check)
 
@@ -79,6 +79,19 @@ def exercise_search(work):
     assert "No matching passages" in run("--search", "substrate").stdout
 
 
+    # A bad source must roll back the entire batch, including prior valid rows.
+    with sqlite3.connect(database) as db:
+        db.executemany("INSERT INTO content(content_id,content_type,transcript) VALUES(?,'youtube',?)",
+                       [("sample00003", "quartz'); DROP TABLE qa; --"), ("sample00004", b"\x1f\x8bcorrupt")])
+    assert run("--search", "quartz", check=False).returncode != 0
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT count(*) FROM transcript_search WHERE content_id='sample00003'").fetchone() == (0,)
+        db.execute("UPDATE content SET transcript=? WHERE content_id='sample00004'", ("fixed",))
+    assert "[quartz]" in run("--search", "quartz").stdout
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT count(*) FROM qa").fetchone() == (0,)
+
+
 def exercise_failed_migration(work):
     work.mkdir()
     env = environment(work)
@@ -90,7 +103,7 @@ def exercise_failed_migration(work):
             INSERT INTO content VALUES('saved','existing','untouched');
             PRAGMA user_version=1;
         """)
-    result = subprocess.run([ROOT / "bin/transcripts-blood", "--search", "moss"], cwd=work,
+    result = subprocess.run([ROOT / "bin/transcripts", "--search", "moss"], cwd=work,
                             env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode and "Could not open or back up" in result.stderr
     with sqlite3.connect(database) as db:
@@ -133,14 +146,14 @@ esac
         tool.write_text("#!/bin/sh\nset -eu\n" + source)
         tool.chmod(0o700)
 
-    def run(binary, *args, check=True):
-        result = subprocess.run([ROOT / "bin" / binary, *args], env=env, cwd=work,
+    def run(*args, check=True):
+        result = subprocess.run([ROOT / "bin/transcripts", *args], env=env, cwd=work,
                               capture_output=True, text=True, timeout=15, check=False)
         if check and result.returncode:
             raise AssertionError(result.stderr)
         return result
 
-    result = run("transcripts-blood", SYNTHETIC_URL)
+    result = run(SYNTHETIC_URL)
     assert "Synthetic summary" in result.stdout and "invented" not in result.stdout
     with sqlite3.connect(env["TRANSCRIPTS_DB"]) as db:
         row = db.execute("SELECT title,transcript,summary,summary_model,summary_input_tokens FROM content").fetchone()
@@ -149,18 +162,18 @@ esac
         assert row[4] == 50, row[4]
         db.execute("INSERT INTO qa(content_id,question,answer) VALUES('sample00000','Q','A')")
     offline = dict(env, OPENAI_API_KEY="")
-    found = subprocess.run([ROOT / "bin/transcripts-blood", "--find", "video about forest moss?"],
+    found = subprocess.run([ROOT / "bin/transcripts", "--find", "video about forest moss?"],
                            cwd=work, env=offline, check=True, capture_output=True, text=True, timeout=15)
     assert "Synthetic summary" in found.stdout
     (work / "fail").touch()
-    assert run("transcripts-blood", "--rerun", SYNTHETIC_URL, check=False).returncode != 0
-    assert "Synthetic summary" in run("transcripts", SYNTHETIC_URL).stdout
-    assert "[moss]" in run("transcripts", "--search", "moss").stdout
+    assert run("--rerun", SYNTHETIC_URL, check=False).returncode != 0
+    assert "Synthetic summary" in run(SYNTHETIC_URL).stdout
+    assert "[moss]" in run("--search", "moss").stdout
     with sqlite3.connect(env["TRANSCRIPTS_DB"]) as db:
         assert db.execute("SELECT answer FROM qa").fetchone() == ("A",)
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     (work / "fail").unlink()
-    run("transcripts-blood", "--rerun", SYNTHETIC_URL)
+    run("--rerun", SYNTHETIC_URL)
     with sqlite3.connect(env["TRANSCRIPTS_DB"]) as db:
         assert db.execute("SELECT count(*) FROM qa").fetchone() == (0,)
     backups = work / "db_backups"
@@ -173,7 +186,7 @@ esac
         db.commit()
         assert Path(env["TRANSCRIPTS_DB"] + "-wal").stat().st_size > 0
         for _ in range(11):
-            assert "Committed in WAL" in run("transcripts-blood", SYNTHETIC_URL).stdout
+            assert "Committed in WAL" in run(SYNTHETIC_URL).stdout
         snapshots = sorted(path for path in backups.glob("sessions.*.sqlite") if path != manual)
         assert len(snapshots) == 10 and manual.read_bytes() == b"preserve"
         with sqlite3.connect(snapshots[-1]) as copy:
@@ -181,7 +194,7 @@ esac
             assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         db.execute("PRAGMA user_version=100")
         db.commit()
-        assert run("transcripts-blood", "--delete", SYNTHETIC_URL, check=False).returncode != 0
+        assert run("--delete", SYNTHETIC_URL, check=False).returncode != 0
         assert db.execute("SELECT count(*) FROM content").fetchone() == (1,)
         assert db.execute("PRAGMA user_version").fetchone() == (100,)
 

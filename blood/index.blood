@@ -1,13 +1,69 @@
 namespace transcript
 
-extern service Index {
-    fn add(id: [u8], title: [u8], author: [u8], text: [u8]) -> i32 = "yt_index_add"
+// Unicode White_Space, including non-breaking spaces common in captions.
+fn index_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 133 || c == 160 || c == 5760 ||
+    (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 ||
+    c == 8287 || c == 12288
+}
+
+// Keep byte offsets into one normalized string, avoiding a string per word.
+struct PassageText { normalized: str = "", offsets: Vec<u64> = [] }
+
+fn passage_text(text: str) -> PassageText {
+    let result = PassageText {}
+    let pos: u64 = 0
+    let first: u64 = 0
+    for c in text.chars() {
+        let next = pos + if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        if index_space(c) {
+            if first < pos {
+                result.offsets.push(result.normalized.len())
+                result.normalized.push(text[first..pos])
+                result.normalized.push(" ")
+            }
+            first = next
+        }
+        pos = next
+    }
+    if first < pos {
+        result.offsets.push(result.normalized.len())
+        result.normalized.push(text[first..pos])
+        result.normalized.push(" ")
+    }
+    result.offsets.push(result.normalized.len())
+    result
+}
+
+fn index_source(row: DbRow, text: str) -> bool needs { Native } {
+    let source = passage_text(text)
+    let count = source.offsets.len()-1
+    let id = db_lit(row.id)
+    let title = db_lit(row.title)
+    let author = db_lit(row.author)
+    let start: u64 = 0
+    while start < count {
+        let end = std.num.min(start+400,count)
+        let passage = db_lit(source.normalized[source.offsets[start]..source.offsets[end]-1])
+        if !db_exec("INSERT INTO transcript_search(content_id,chunk_index,start_word,end_word,title,author,text) VALUES($id,${start/340},$start,$end,$title,$author,$passage);") { return false }
+        if end == count { break }
+        start += 340
+    }
+    db_exec("INSERT INTO transcript_search_indexed(content_id) VALUES($id);")
+}
+
+test "passage offsets respect unicode whitespace and UTF-8" {
+    let source = passage_text("  café 森林　🌲  ")
+    assert source.normalized == "café 森林 🌲 "
+    assert source.offsets.len() == 4
+    assert source.offsets[1] == 6 && source.offsets[2] == 13
+    assert passage_text("  ").offsets.len() == 1
 }
 
 // Hold the write reservation while reading and indexing each batch. This
 // prevents another client from changing a source between decoding and commit.
 // Schema-v3 triggers invalidate the index when the source changes later.
-fn db_index() -> bool needs { Native, Index } {
+fn db_index() -> bool needs { Native } {
     while true {
         if !db_exec("BEGIN IMMEDIATE;") { return false }
         let pending = sql_native("SELECT json_object('id',content_id,'title',coalesce(title,''),'author',coalesce(author,'')) FROM content WHERE NOT EXISTS(SELECT 1 FROM transcript_search_indexed i WHERE i.content_id=content.content_id) LIMIT 25;",true)
@@ -35,8 +91,7 @@ fn db_index() -> bool needs { Native, Index } {
                 let _ = db_exec("ROLLBACK;")
                 return false
             }
-            let status = Index.add(std.bytes.of_str(row.id),std.bytes.of_str(row.title),std.bytes.of_str(row.author),std.bytes.of_str(decoded))
-            if status != 0 {
+            if !index_source(row,decoded) {
                 let _ = db_exec("ROLLBACK;")
                 return false
             }

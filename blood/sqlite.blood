@@ -1,46 +1,299 @@
 namespace transcript
 
-extern service Sqlite {
-    fn open(path: [u8], readonly: i32) -> i32 = "yt_sql_open"
-    fn close() = "yt_sql_close"
-    fn exec(sql: [u8]) -> i32 = "yt_sql_exec"
-    fn bind(sql: [u8], blob: [u8]) -> i32 = "yt_sql_bind"
-    fn memory(sql: [u8]) -> i32 = "yt_sql_memory"
-    fn blob(id: [u8]) -> i32 = "yt_sql_blob"
-    fn result_len() -> u64 = "yt_sql_result_len"
-    fn result_copy(mut out: [u8]) -> i32 = "yt_sql_result_copy"
+extern service SqliteC {
+    fn open(name: std.ffi.CStr, mut db: Option<std.ffi.MutPtr<u8>>, flags: i32, vfs: Option<std.ffi.CStr>) -> i32 = "sqlite3_open_v2"
+    fn close(db: std.ffi.MutPtr<u8>) -> i32 = "sqlite3_close_v2"
+    fn busy_timeout(db: std.ffi.MutPtr<u8>, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn autocommit(db: std.ffi.MutPtr<u8>) -> i32 = "sqlite3_get_autocommit"
+    fn exec(db: std.ffi.MutPtr<u8>, sql: std.ffi.CStr, callback: u64, data: u64, error: u64) -> i32 = "sqlite3_exec"
+    // A native 64-bit address lets SQLite advance through the same arena-backed SQL string.
+    fn prepare(db: std.ffi.MutPtr<u8>, sql: u64, size: i32, mut stmt: Option<std.ffi.MutPtr<u8>>, mut tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn finalize(stmt: std.ffi.MutPtr<u8>) -> i32 = "sqlite3_finalize"
+    fn step(stmt: std.ffi.MutPtr<u8>) -> i32 = "sqlite3_step"
+    fn parameter_index(stmt: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> i32 = "sqlite3_bind_parameter_index"
+    fn bind_blob(stmt: std.ffi.MutPtr<u8>, index: i32, @ptr data: [u8], size: u64, destructor: u64) -> i32 = "sqlite3_bind_blob64"
+    fn bind_empty_blob(stmt: std.ffi.MutPtr<u8>, index: i32, size: i32) -> i32 = "sqlite3_bind_zeroblob"
+    fn bind_text(stmt: std.ffi.MutPtr<u8>, index: i32, @ptr data: [u8], size: i32, destructor: u64) -> i32 = "sqlite3_bind_text"
+    fn column_count(stmt: std.ffi.MutPtr<u8>) -> i32 = "sqlite3_column_count"
+    fn column_text(stmt: std.ffi.MutPtr<u8>, index: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_text"
+    fn column_blob(stmt: std.ffi.MutPtr<u8>, index: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_blob"
+    fn column_bytes(stmt: std.ffi.MutPtr<u8>, index: i32) -> i32 = "sqlite3_column_bytes"
+    fn copy(@ptr mut out: [u8], data: std.ffi.Ptr<u8>, size: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memcpy"
 }
 
-fn sql_result() -> Vec<u8> needs { Sqlite } {
-    let size = Sqlite.result_len()
-    let bytes = Vec.with_capacity<u8>(size)
-    for i in 0..size { bytes.push(0) }
-    if Sqlite.result_copy(mut bytes) == 0 { return Vec.new<u8>() }
-    bytes
+const SQLITE_OK: i32 = 0
+const SQLITE_ROW: i32 = 100
+const SQLITE_DONE: i32 = 101
+const SQLITE_OPEN_READONLY: i32 = 1
+const SQLITE_OPEN_READWRITE_CREATE: i32 = 6
+const SQLITE_TRANSIENT: u64 = 18446744073709551615
+const SQLITE_MAX_LENGTH_ARGUMENT: u64 = 2147483647
+
+service Sqlite {
+    fn execute(path: str, readonly: bool, sql: str, blob: Option<[u8]>) -> Option<std.bytes.Bytes>
+    fn blob(path: str, id: str) -> Option<Vec<u8>>
+    fn memory(sql: str) -> Option<std.bytes.Bytes>
+    fn close()
+}
+
+struct SqliteConnection {
+    db: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null<u8>()
+    path: str = ""
+    readonly: bool = false
+}
+
+layer Sqlite.Live: Sqlite needs { SqliteC } {
+    let connection: std.sync.Mutex<SqliteConnection> = std.sync.Mutex.new(SqliteConnection {})
+    defer sqlite_disconnect(connection)
+
+    fn execute(path: str, readonly: bool, sql: str, blob: Option<[u8]>) -> Option<std.bytes.Bytes> {
+        connection.with { connection =>
+            if !sqlite_connect(mut connection,path,readonly) { return .None }
+            sqlite_execute(connection.db,sql,blob)
+        }
+    }
+
+    fn blob(path: str, id: str) -> Option<Vec<u8>> {
+        connection.with { connection =>
+            if !sqlite_connect(mut connection,path,true) { return .None }
+            sqlite_read_blob(connection.db,id)
+        }
+    }
+
+    fn memory(sql: str) -> Option<std.bytes.Bytes> {
+        let db = sqlite_open(c":memory:",SQLITE_OPEN_READWRITE_CREATE)
+        if db.is_null() { return .None }
+        let result = sqlite_execute(db,sql,.None)
+        let _ = SqliteC.close(db)
+        result
+    }
+
+    fn close() { sqlite_disconnect(connection) }
+}
+
+fn sqlite_disconnect(connection: view std.sync.Mutex<SqliteConnection>) needs { SqliteC } {
+    connection.with { connection => sqlite_close(mut connection) }
+}
+
+fn sqlite_close(mut connection: SqliteConnection) needs { SqliteC } {
+    if !connection.db.is_null() { let _ = SqliteC.close(connection.db) }
+    connection = SqliteConnection {}
+}
+
+fn sqlite_connect(mut connection: SqliteConnection, path: str, readonly: bool) -> bool needs { SqliteC } {
+    if path == "" || path.contains("\0") { return false }
+    if !connection.db.is_null() && connection.path == path && (readonly || !connection.readonly) { return true }
+    sqlite_close(mut connection)
+    let flags = if readonly { SQLITE_OPEN_READONLY } else { SQLITE_OPEN_READWRITE_CREATE }
+    let db = provide { std.mem.Arena } {
+        try { sqlite_open(std.ffi.CStr.from_str(path)?,flags) }
+        catch { std.Malformed { .. } => std.ffi.MutPtr.null<u8>() }
+    }
+    if db.is_null() { return false }
+    let _ = SqliteC.busy_timeout(db,5000)
+    if SqliteC.exec(db,c"PRAGMA foreign_keys=ON",0,0,0) != SQLITE_OK {
+        let _ = SqliteC.close(db)
+        return false
+    }
+    connection = SqliteConnection { db, path: path.clone(), readonly }
+    true
+}
+
+fn sqlite_open(path: std.ffi.CStr, flags: i32) -> std.ffi.MutPtr<u8> needs { SqliteC } {
+    let opened: Option<std.ffi.MutPtr<u8>> = .None
+    let status = SqliteC.open(path,mut opened,flags,.None)
+    if opened is .Some(db) {
+        if status == SQLITE_OK { return db }
+        let _ = SqliteC.close(db)
+    }
+    std.ffi.MutPtr.null<u8>()
+}
+
+fn sqlite_abort(db: std.ffi.MutPtr<u8>) needs { SqliteC } {
+    if SqliteC.autocommit(db) == 0 { let _ = SqliteC.exec(db,c"ROLLBACK",0,0,0) }
+    let _ = SqliteC.exec(db,c"DROP TABLE IF EXISTS temp.guard",0,0,0)
+}
+
+fn sqlite_execute(db: std.ffi.MutPtr<u8>, sql: str, blob: Option<[u8]>) -> Option<std.bytes.Bytes> needs { SqliteC } {
+    let result: Option<std.bytes.Bytes> = provide { std.mem.Arena } {
+        try {
+            if sql.len() > SQLITE_MAX_LENGTH_ARGUMENT { .None }
+            else { sqlite_run(db,std.ffi.CStr.from_str(sql)?,sql.len(),blob) }
+        } catch { std.Malformed { .. } => .None }
+    }
+    if result is .None { sqlite_abort(db) }
+    result
+}
+
+// SQLite decides statement boundaries, including triggers and quoted semicolons.
+fn sqlite_run(db: std.ffi.MutPtr<u8>, sql: std.ffi.CStr, length: u64, blob: Option<[u8]>) -> Option<std.bytes.Bytes> needs { SqliteC } {
+    let start = sql.as_ptr()
+    let end = start + length
+    let cursor = start
+    let bound = false
+    let output = std.bytes.Bytes.new()
+    while cursor < end {
+        let prepared: Option<std.ffi.MutPtr<u8>> = .None
+        let tail: u64 = 0
+        let status = SqliteC.prepare(db,cursor,(end-cursor).to_i32(),mut prepared,mut tail)
+        if status != SQLITE_OK || tail <= cursor || tail > end {
+            if prepared is .Some(stmt) { let _ = SqliteC.finalize(stmt) }
+            return .None
+        }
+        cursor = tail
+        let .Some(stmt) = prepared else { continue }
+        let ok = sqlite_statement(stmt,blob,mut bound,mut output)
+        let finished = SqliteC.finalize(stmt)
+        if !ok || finished != SQLITE_OK { return .None }
+    }
+    if blob is .Some(_) && !bound { return .None }
+    .Some(move output)
+}
+
+fn sqlite_statement(stmt: std.ffi.MutPtr<u8>, blob: Option<[u8]>, mut bound: bool, mut output: std.bytes.Bytes) -> bool needs { SqliteC } {
+    if blob is .Some(data) {
+        let index = SqliteC.parameter_index(stmt,c":transcript")
+        if index != 0 {
+            // SQLite copies borrowed data before the FFI call returns.
+            let status = if data.is_empty() { SqliteC.bind_empty_blob(stmt,index,0) }
+            else { SqliteC.bind_blob(stmt,index,data,data.len(),SQLITE_TRANSIENT) }
+            if status != SQLITE_OK { return false }
+            bound = true
+        }
+    }
+    let status = SqliteC.step(stmt)
+    let count = SqliteC.column_count(stmt)
+    while status == SQLITE_ROW {
+        let index: i32 = 0
+        while index < count {
+            if index != 0 { output.push_byte(124) }
+            let data = SqliteC.column_text(stmt,index)
+            if !sqlite_append(mut output,data,SqliteC.column_bytes(stmt,index)) { return false }
+            index += 1
+        }
+        output.push_byte(10)
+        status = SqliteC.step(stmt)
+    }
+    status == SQLITE_DONE
+}
+
+fn sqlite_append(mut output: std.bytes.Bytes, nullable: Option<std.ffi.Ptr<u8>>, size: i32) -> bool needs { SqliteC } {
+    if size == 0 { return true }
+    let .Some(data) = nullable else { return false }
+    if size < 0 || data.is_null() { return false }
+    let start = output.len()
+    let end = start + size.to_u64()
+    output.resize(end,0)
+    let _ = SqliteC.copy(mut output.slice_mut(start,end),data,std.ffi.CSize.from_u64(size.to_u64()))
+    true
+}
+
+fn sqlite_read_blob(db: std.ffi.MutPtr<u8>, id: str) -> Option<Vec<u8>> needs { SqliteC } {
+    if id.len() > SQLITE_MAX_LENGTH_ARGUMENT { return .None }
+    let prepared: Option<std.ffi.MutPtr<u8>> = .None
+    let tail: u64 = 0
+    let status = SqliteC.prepare(db,c"SELECT transcript FROM content WHERE content_id=?1".as_ptr(),-1,mut prepared,mut tail)
+    if status != SQLITE_OK {
+        if prepared is .Some(stmt) { let _ = SqliteC.finalize(stmt) }
+        return .None
+    }
+    let .Some(stmt) = prepared else { return .None }
+    // Bind a non-null pointer even for an empty ID so SQLite sees empty text.
+    let key = if id == "" { std.bytes.of_str(" ") } else { std.bytes.of_str(id) }
+    let output = std.bytes.Bytes.new()
+    let ok = SqliteC.bind_text(stmt,1,key,id.len().to_i32(),SQLITE_TRANSIENT) == SQLITE_OK &&
+        SqliteC.step(stmt) == SQLITE_ROW
+    if ok {
+        let data = SqliteC.column_blob(stmt,0)
+        let size = SqliteC.column_bytes(stmt,0)
+        ok = sqlite_append(mut output,data,size)
+    }
+    let _ = SqliteC.finalize(stmt)
+    if !ok { return .None }
+    .Some(output.into_vec())
 }
 
 fn sql_native(sql: str, readonly: bool) -> Option<str> needs { Native } {
-    let mode: i32 = if readonly { 1 } else { 0 }
-    if Sqlite.open(std.bytes.of_str(db_path()),mode) == 0 { return .None }
-    if Sqlite.exec(std.bytes.of_str(sql)) == 0 { return .None }
-    let bytes = sql_result()
-    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+    let .Some(bytes) = Sqlite.execute(db_path(),readonly,sql,.None) else { return .None }
+    try { .Some(bytes.into_str()?) } catch { std.Malformed { .. } => .None }
 }
 
 fn sql_close() needs { Native } { Sqlite.close() }
 
-fn sql_blob(id: str) -> Option<Vec<u8>> needs { Native } {
-    if Sqlite.open(std.bytes.of_str(db_path()),1) == 0 || Sqlite.blob(std.bytes.of_str(id)) == 0 { return .None }
-    .Some(sql_result())
-}
+fn sql_blob(id: str) -> Option<Vec<u8>> needs { Native } { Sqlite.blob(db_path(),id) }
 
 fn sql_with_blob(sql: str, data: Vec<u8>) -> bool needs { Native } {
-    if Sqlite.open(std.bytes.of_str(db_path()),0) == 0 { return false }
-    Sqlite.bind(std.bytes.of_str(sql),data) != 0
+    Sqlite.execute(db_path(),false,sql,.Some(data)) is .Some(_)
 }
 
 fn sql_memory(sql: str) -> str needs { Native } {
-    if Sqlite.memory(std.bytes.of_str(sql)) == 0 { return "" }
-    let bytes = sql_result()
-    std.text.from_utf8_slice(bytes) ?? ""
+    let .Some(bytes) = Sqlite.memory(sql) else { return "" }
+    bytes.into_str() ?? ""
+}
+
+test "SQLite handles empty statements, null columns and invalid SQL" {
+    provide { SqliteC, Sqlite.Live } {
+        let result = Sqlite.memory("; SELECT NULL,'a;b'; -- trailing comment")
+        assert result is .Some(_)
+        if result is .Some(bytes) { assert (bytes.to_str() ?? "") == "|a;b\n" }
+        assert Sqlite.memory("SELECT * FROM missing_table") is .None
+        assert Sqlite.memory("SELECT 1;\0SELECT 2") is .None
+    }
+}
+
+test "SQLite keeps a connection across statements and rolls back failed writes" {
+    provide { SqliteC, Sqlite.Live } {
+        assert Sqlite.execute(":memory:",false,"CREATE TABLE content(content_id TEXT PRIMARY KEY, transcript BLOB);",.None) is .Some(_)
+        let payload: Vec<u8> = [0,255,0,31]
+        assert Sqlite.execute(":memory:",false,"INSERT INTO content VALUES('short',:transcript);",.Some(payload)) is .Some(_)
+        assert Sqlite.execute(":memory:",false,"BEGIN; DELETE FROM content; SELECT * FROM missing;",.None) is .None
+        let saved = Sqlite.blob(":memory:","short")
+        assert saved is .Some(_)
+        if saved is .Some(data) { assert data == payload }
+        Sqlite.close()
+    }
+}
+
+test "SQLite keeps transaction state, parser boundaries, and binary values" {
+    provide { SqliteC, Sqlite.Live } {
+        let path = ":memory:"
+        let schema = "CREATE TABLE content(content_id TEXT PRIMARY KEY, transcript BLOB);
+CREATE TABLE log(message TEXT);
+CREATE TRIGGER on_insert AFTER INSERT ON content BEGIN INSERT INTO log VALUES('one; two'); INSERT INTO log VALUES(NEW.content_id); END;"
+        assert Sqlite.execute(path,false,schema,.None) is .Some(_)
+
+        assert Sqlite.execute(path,false,"BEGIN; CREATE TEMP TABLE guard(n INTEGER CHECK(n=0));",.None) is .Some(_)
+        assert Sqlite.execute(path,false,"INSERT INTO log VALUES('rolled back');",.None) is .Some(_)
+        assert Sqlite.execute(path,false,"INSERT INTO temp.guard VALUES(1);",.None) is .None
+        let .Some(rolled_back) = Sqlite.execute(path,true,"SELECT count(*) FROM log; SELECT count(*) FROM sqlite_temp_master WHERE name='guard';",.None) else { assert false; return }
+        assert (rolled_back.to_str() ?? "") == "0\n0\n"
+
+        let plaintext = "ab\0cd"
+        let input = std.bytes.of_str(plaintext)
+        assert Sqlite.execute(path,false,"BEGIN; INSERT INTO content VALUES('O''Brien',:transcript); INSERT INTO content VALUES(char(0),:transcript); COMMIT;",.Some(input)) is .Some(_)
+        let .Some(saved) = Sqlite.blob(path,"O'Brien") else { assert false; return }
+        assert (std.text.from_utf8_slice(saved) ?? "") == plaintext
+        let .Some(embedded_nul) = Sqlite.blob(path,"\0") else { assert false; return }
+        assert (std.text.from_utf8_slice(embedded_nul) ?? "") == plaintext
+        assert Sqlite.blob(path,"missing") is .None
+
+        let empty = std.bytes.of_str("")
+        assert Sqlite.execute(path,false,"INSERT INTO content VALUES('',:transcript);",.Some(empty)) is .Some(_)
+        let .Some(zero_blob) = Sqlite.blob(path,"") else { assert false; return }
+        assert zero_blob.is_empty()
+        let .Some(formatted) = Sqlite.execute(path,true,"SELECT message,NULL,'ok' FROM log LIMIT 1;",.None) else { assert false; return }
+        assert (formatted.to_str() ?? "") == "one; two||ok\n"
+
+        assert Sqlite.execute(path,false,"BEGIN; INSERT INTO log VALUES('invalid');",.None) is .Some(_)
+        assert Sqlite.execute(path,false,"SELECT 1;\0 SELECT 2;",.None) is .None
+        let .Some(invalid_rollback) = Sqlite.execute(path,true,"SELECT count(*) FROM log WHERE message='invalid';",.None) else { assert false; return }
+        assert (invalid_rollback.to_str() ?? "") == "0\n"
+
+        let .Some(fts) = Sqlite.memory("CREATE VIRTUAL TABLE content USING fts5(body); INSERT INTO content VALUES('forest'); SELECT count(*) FROM content;") else { assert false; return }
+        assert (fts.to_str() ?? "") == "1\n"
+        assert Sqlite.memory("SELECT * FROM content;") is .None
+        assert Sqlite.blob(path,"O'Brien") is .Some(_)
+        Sqlite.close()
+        assert Sqlite.blob(path,"O'Brien") is .None
+    }
 }
