@@ -39,6 +39,16 @@ fn db_backup(stamp: str, uuid: str) -> bool needs { Native } {
     publish_snapshot(partial,dest,backupdir,base,ext) ?? false
 }
 
+fn db_snapshot() -> bool needs { Native } {
+    if !db_exists() { return true }
+    let .Some(header) = sql_native("SELECT replace(strftime('%Y-%m-%dT%H-%M-%fZ','now'),'.','-'),lower(hex(randomblob(16)));",false) else { return false }
+    let meta = header.trim().replace("|","\n").lines()
+    if meta.len() != 2 || meta[1].len() != 32 { return false }
+    let h = meta[1].clone()
+    let uuid = "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+    db_backup(meta[0],uuid)
+}
+
 fn db_open() -> bool needs { Native } {
     let path = db_path()
     let dir = std.path.parent(path) ?? "."
@@ -46,14 +56,10 @@ fn db_open() -> bool needs { Native } {
     if !ensure_dir(dir) { return false }
     let version = "0"
     if db_exists() {
-        let .Some(header) = sql_native("PRAGMA user_version; SELECT replace(strftime('%Y-%m-%dT%H-%M-%fZ','now'),'.','-'),lower(hex(randomblob(16)));",false) else { return false }
-        let meta = header.trim().replace("|","\n").lines()
-        if meta.len() != 3 || meta[2].len() != 32 { return false }
-        version = meta[0].clone()
+        let .Some(header) = sql_native("PRAGMA user_version;",false) else { return false }
+        version = header.trim()
         if version != "0" && version != "1" && version != "2" && version != "3" { return false }
-        let h = meta[2].clone()
-        let uuid = "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
-        if !db_backup(meta[1],uuid) { return false }
+        if version != "3" && !db_snapshot() { return false }
     }
     if version == "0" {
         if !db_exec("BEGIN IMMEDIATE;
@@ -173,6 +179,7 @@ fn db_save(s: Session, force: bool) -> bool needs { Native } {
     if s.id == "" || s.kind == "" { return false }
     let gz = pack_transcript(s.text)
     if gz.is_empty() || s.text.trim() == "" { return false }
+    if force && !db_snapshot() { warn("Could not back up the session database"); return false }
     let id = db_lit(s.id)
     let sql = "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;"
     sql.push("CREATE TEMP TABLE guard(n INTEGER CHECK(n=0)); INSERT INTO guard SELECT count(*) FROM content WHERE content_id=$id")
@@ -194,6 +201,7 @@ fn db_save(s: Session, force: bool) -> bool needs { Native } {
 }
 
 fn db_delete(id: str) -> bool needs { Native } {
+    if !db_snapshot() { warn("Could not back up the session database"); return false }
     let key = db_lit(id)
     db_exec("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE; DELETE FROM qa WHERE content_id=$key; DELETE FROM content_embeddings WHERE content_id=$key; DELETE FROM transcript_chunk_embeddings WHERE content_id=$key; DELETE FROM content WHERE content_id=$key; COMMIT;")
 }

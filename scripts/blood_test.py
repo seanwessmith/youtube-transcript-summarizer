@@ -44,6 +44,11 @@ def exercise_search(work):
         ])
 
     hit = run("--search", '"café naïve"').stdout
+    snapshots = list((work / "db_backups").glob("sessions.*.sqlite"))
+    assert len(snapshots) == 1
+    with sqlite3.connect(snapshots[0]) as copy:
+        assert copy.execute("PRAGMA user_version").fetchone() == (1,)
+        assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     assert "Words 1-400:" in hit and "Words 341-740:" in hit, hit
     assert "[café naïve]" in hit and "Zoë" in hit, hit
     hit = run("--search", '"日本語 森林"').stdout
@@ -88,6 +93,7 @@ def exercise_search(work):
         assert db.execute("SELECT count(*) FROM transcript_search WHERE content_id='sample00003'").fetchone() == (0,)
         db.execute("UPDATE content SET transcript=? WHERE content_id='sample00004'", ("fixed",))
     assert "[quartz]" in run("--search", "quartz").stdout
+    assert list((work / "db_backups").glob("sessions.*.sqlite")) == snapshots
     with sqlite3.connect(database) as db:
         assert db.execute("SELECT count(*) FROM qa").fetchone() == (0,)
 
@@ -110,6 +116,7 @@ def exercise_failed_migration(work):
         assert db.execute("PRAGMA user_version").fetchone() == (1,)
         assert db.execute("SELECT * FROM content").fetchall() == [("saved", "existing", "untouched")]
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert len(list((work / "db_backups").glob("sessions.*.sqlite"))) == 1
 
 
 def exercise(work):
@@ -154,6 +161,8 @@ esac
         return result
 
     result = run(SYNTHETIC_URL)
+    backups = work / "db_backups"
+    assert not backups.exists()
     assert "Synthetic summary" in result.stdout and "invented" not in result.stdout
     with sqlite3.connect(env["TRANSCRIPTS_DB"]) as db:
         row = db.execute("SELECT title,transcript,summary,summary_model,summary_input_tokens FROM content").fetchone()
@@ -165,18 +174,20 @@ esac
     found = subprocess.run([ROOT / "bin/transcripts", "--find", "video about forest moss?"],
                            cwd=work, env=offline, check=True, capture_output=True, text=True, timeout=15)
     assert "Synthetic summary" in found.stdout
+    assert not backups.exists()
     (work / "fail").touch()
     assert run("--rerun", SYNTHETIC_URL, check=False).returncode != 0
     assert "Synthetic summary" in run(SYNTHETIC_URL).stdout
     assert "[moss]" in run("--search", "moss").stdout
+    assert not backups.exists()
     with sqlite3.connect(env["TRANSCRIPTS_DB"]) as db:
         assert db.execute("SELECT answer FROM qa").fetchone() == ("A",)
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     (work / "fail").unlink()
     run("--rerun", SYNTHETIC_URL)
+    assert len(list(backups.glob("sessions.*.sqlite"))) == 1
     with sqlite3.connect(env["TRANSCRIPTS_DB"]) as db:
         assert db.execute("SELECT count(*) FROM qa").fetchone() == (0,)
-    backups = work / "db_backups"
     manual = backups / "sessions.manual.sqlite"
     manual.write_bytes(b"preserve")
     with sqlite3.connect(env["TRANSCRIPTS_DB"]) as db:
@@ -185,18 +196,41 @@ esac
         db.execute("UPDATE content SET title='Committed in WAL'")
         db.commit()
         assert Path(env["TRANSCRIPTS_DB"] + "-wal").stat().st_size > 0
+        initial = set(backups.glob("sessions.*.sqlite"))
         for _ in range(11):
             assert "Committed in WAL" in run(SYNTHETIC_URL).stdout
-        snapshots = sorted(path for path in backups.glob("sessions.*.sqlite") if path != manual)
-        assert len(snapshots) == 10 and manual.read_bytes() == b"preserve"
-        with sqlite3.connect(snapshots[-1]) as copy:
+        assert set(backups.glob("sessions.*.sqlite")) == initial
+        run("--rerun", SYNTHETIC_URL)
+        wal_snapshot, = set(backups.glob("sessions.*.sqlite")) - initial
+        with sqlite3.connect(wal_snapshot) as copy:
             assert copy.execute("SELECT title FROM content").fetchone() == ("Committed in WAL",)
             assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        for _ in range(10):
+            run("--rerun", SYNTHETIC_URL)
+        snapshots = sorted(path for path in backups.glob("sessions.*.sqlite") if path != manual)
+        assert len(snapshots) == 10 and manual.read_bytes() == b"preserve"
+        # A failed backup must prevent deletion while leaving reads available.
+        saved_backups = work / "saved-backups"
+        backups.rename(saved_backups)
+        backups.write_text("blocked")
+        assert "Synthetic summary" in run(SYNTHETIC_URL).stdout
+        assert run("--delete", SYNTHETIC_URL, check=False).returncode != 0
+        assert db.execute("SELECT count(*) FROM content").fetchone() == (1,)
+        backups.unlink()
+        saved_backups.rename(backups)
         db.execute("PRAGMA user_version=100")
         db.commit()
         assert run("--delete", SYNTHETIC_URL, check=False).returncode != 0
         assert db.execute("SELECT count(*) FROM content").fetchone() == (1,)
         assert db.execute("PRAGMA user_version").fetchone() == (100,)
+        db.execute("PRAGMA user_version=3")
+        db.commit()
+        before_delete = set(backups.glob("sessions.*.sqlite"))
+        run("--delete", SYNTHETIC_URL)
+        assert db.execute("SELECT count(*) FROM content").fetchone() == (0,)
+        delete_snapshot, = set(backups.glob("sessions.*.sqlite")) - before_delete
+        with sqlite3.connect(delete_snapshot) as copy:
+            assert copy.execute("SELECT count(*) FROM content").fetchone() == (1,)
 
 
 if __name__ == "__main__":

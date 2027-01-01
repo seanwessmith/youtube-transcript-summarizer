@@ -98,7 +98,7 @@ The noninteractive audit and raw export commands reuse a saved transcript when a
 
 ## Storage and troubleshooting
 
-The app tracks SQLite schema versions with `PRAGMA user_version`. Before opening an existing library for mutation or migration, it creates a consistent snapshot in `db_backups/` beside the database and retains the ten newest matching snapshots. Keep databases and backups out of Git.
+The app tracks SQLite schema versions with `PRAGMA user_version`. It creates a consistent snapshot before migrating an existing library, deleting a session, or replacing a session with a re-run. Ordinary launches, searches, new sessions and Q&A do not create backups. Destructive changes and migrations stop if the snapshot fails. Snapshots live in `db_backups/` beside the database, with the ten newest matching snapshots retained. Keep databases and backups out of Git.
 
 Run `./transcripts --doctor` to check dependencies, SQLite and OpenAI access. Caption lookup prefers provided subtitles, then automatic captions. If captions are unavailable, the app tries audio download and Whisper. Completed Whisper chunks are cached so an interrupted transcription can resume on the next attempt with the same URL and settings.
 
